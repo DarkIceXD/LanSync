@@ -1,0 +1,3 @@
+LANSync uses one scrollable column on Android and a centered column in its resizable Linux window. The folder and sync status come first. The same labeled buttons support touch, keyboard focus and screen readers. Cards, fields, buttons and messages share the semantic roles in `assets/theme.json` in both appearances.
+
+Buttons show hover, press, disabled and keyboard-focus states. Editors open and dismiss with the native dialog transition. System prompts use the platform's motion and focus handling. Activity and sync status update in place so they do not move focus or replay animations for every file.

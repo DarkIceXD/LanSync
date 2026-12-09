@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LANSync
+Comment=Sync a folder with paired devices on your local network
+Exec=lansync-gui
+Icon=lansync
+Terminal=false
+Categories=Utility;FileTools;Network;
+StartupNotify=true
+StartupWMClass=net.lansync.app

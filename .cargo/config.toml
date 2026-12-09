@@ -1,0 +1,5 @@
+[build]
+target-dir = "target"
+
+[alias]
+gui = "run --locked --manifest-path app/Cargo.toml --features linux-window --bin lansync-gui --"

@@ -1,0 +1,178 @@
+package net.lansync.app;
+
+import android.database.*;
+import android.os.*;
+import android.provider.DocumentsContract.Document;
+import android.provider.DocumentsContract.Root;
+import android.provider.DocumentsProvider;
+import android.webkit.MimeTypeMap;
+import java.io.*;
+import java.util.Locale;
+
+/** Makes the app-owned sync folder available through Android's system file picker. */
+public final class SyncDocuments extends DocumentsProvider {
+  static final String AUTHORITY = "net.lansync.app.files";
+  private static final String[] DOCS = {
+    Document.COLUMN_DOCUMENT_ID,
+    Document.COLUMN_DISPLAY_NAME,
+    Document.COLUMN_MIME_TYPE,
+    Document.COLUMN_SIZE,
+    Document.COLUMN_LAST_MODIFIED,
+    Document.COLUMN_FLAGS
+  };
+  private static final String[] ROOTS = {
+    Root.COLUMN_ROOT_ID,
+    Root.COLUMN_DOCUMENT_ID,
+    Root.COLUMN_TITLE,
+    Root.COLUMN_FLAGS,
+    Root.COLUMN_ICON
+  };
+
+  @Override
+  public boolean onCreate() {
+    return true;
+  }
+
+  private File root() throws IOException {
+    File file = Engine.folder(getContext()).getCanonicalFile();
+    if (!file.isDirectory() && !file.mkdirs() && !file.isDirectory()) throw new IOException();
+    return file;
+  }
+
+  private static boolean safe(String name) {
+    return !name.isEmpty()
+        && !name.equals(".")
+        && !name.equals("..")
+        && !name.equalsIgnoreCase(".lansync-work")
+        && !name.contains("/")
+        && name.indexOf(0) < 0;
+  }
+
+  private File resolve(String id) throws FileNotFoundException {
+    try {
+      File file = root();
+      if (id.equals("home")) return file;
+      if (!id.startsWith("home/")) throw new IOException();
+      for (String part : id.substring(5).split("/", -1)) {
+        if (!safe(part)) throw new IOException();
+        file = new File(file, part);
+        if (!file.equals(file.getCanonicalFile())) throw new IOException();
+      }
+      if (!file.exists()) throw new IOException();
+      return file;
+    } catch (IOException e) {
+      throw new FileNotFoundException("Unavailable file");
+    }
+  }
+
+  private static MatrixCursor cursor(String[] provided, String[] defaults) {
+    return new MatrixCursor(provided == null ? defaults : provided);
+  }
+
+  @Override
+  public Cursor queryRoots(String[] projection) {
+    MatrixCursor c = cursor(projection, ROOTS);
+    c.newRow()
+        .add(Root.COLUMN_ROOT_ID, "files")
+        .add(Root.COLUMN_DOCUMENT_ID, "home")
+        .add(Root.COLUMN_TITLE, "LANSync files")
+        .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD)
+        .add(Root.COLUMN_ICON, R.drawable.mark);
+    return c;
+  }
+
+  private static void addFile(MatrixCursor c, String id, File file) {
+    String name = file.getName();
+    String mime =
+        file.isDirectory()
+            ? Document.MIME_TYPE_DIR
+            : MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(
+                    name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+    int flags =
+        file.isDirectory() ? Document.FLAG_DIR_SUPPORTS_CREATE : Document.FLAG_SUPPORTS_WRITE;
+    if (!id.equals("home")) flags |= Document.FLAG_SUPPORTS_RENAME | Document.FLAG_SUPPORTS_DELETE;
+    c.newRow()
+        .add(Document.COLUMN_DOCUMENT_ID, id)
+        .add(Document.COLUMN_DISPLAY_NAME, id.equals("home") ? "LANSync files" : name)
+        .add(Document.COLUMN_MIME_TYPE, mime == null ? "application/octet-stream" : mime)
+        .add(Document.COLUMN_SIZE, file.length())
+        .add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
+        .add(Document.COLUMN_FLAGS, flags);
+  }
+
+  @Override
+  public Cursor queryDocument(String id, String[] projection) throws FileNotFoundException {
+    MatrixCursor c = cursor(projection, DOCS);
+    addFile(c, id, resolve(id));
+    return c;
+  }
+
+  @Override
+  public Cursor queryChildDocuments(String id, String[] projection, String sort)
+      throws FileNotFoundException {
+    MatrixCursor c = cursor(projection, DOCS);
+    File[] children = resolve(id).listFiles();
+    if (children == null) throw new FileNotFoundException();
+    for (File child : children) {
+      if (!safe(child.getName())) continue;
+      String childId = id + "/" + child.getName();
+      try {
+        addFile(c, childId, resolve(childId));
+      } catch (FileNotFoundException ignored) {
+      }
+    }
+    return c;
+  }
+
+  @Override
+  public boolean isChildDocument(String parent, String child) {
+    try {
+      resolve(parent);
+      resolve(child);
+      return child.startsWith(parent + "/");
+    } catch (FileNotFoundException e) {
+      return false;
+    }
+  }
+
+  @Override
+  public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal)
+      throws FileNotFoundException {
+    File f = resolve(id);
+    if (!f.isFile()) throw new FileNotFoundException();
+    return ParcelFileDescriptor.open(f, ParcelFileDescriptor.parseMode(mode));
+  }
+
+  @Override
+  public String createDocument(String parent, String mime, String name)
+      throws FileNotFoundException {
+    if (!safe(name)) throw new FileNotFoundException();
+    File f = new File(resolve(parent), name);
+    try {
+      if (Document.MIME_TYPE_DIR.equals(mime) ? !f.mkdir() : !f.createNewFile())
+        throw new IOException();
+    } catch (IOException e) {
+      throw new FileNotFoundException("Could not create file");
+    }
+    return parent + "/" + name;
+  }
+
+  @Override
+  public String renameDocument(String id, String name) throws FileNotFoundException {
+    if (id.equals("home") || !safe(name)) throw new FileNotFoundException();
+    File old = resolve(id);
+    try {
+      java.nio.file.Files.move(old.toPath(), new File(old.getParentFile(), name).toPath());
+    } catch (IOException e) {
+      throw new FileNotFoundException("Could not rename file");
+    }
+    return id.substring(0, id.lastIndexOf('/') + 1) + name;
+  }
+
+  @Override
+  public void deleteDocument(String id) throws FileNotFoundException {
+    if (id.equals("home") || !resolve(id).delete())
+      throw new FileNotFoundException("Remove directory contents first");
+  }
+}
