@@ -2,7 +2,11 @@
 use crate::{
     Session,
     session::{Live, Profile, Role},
-    ui,
+    ui::{
+        self,
+        ButtonStyle::{OnAccent, Primary, Secondary},
+        Icon,
+    },
 };
 use anyhow::{Result, anyhow, ensure};
 use nsh_base::{alert_dialog, dialog, theme};
@@ -311,44 +315,97 @@ pub(crate) fn screen(session: Arc<Session>) -> impl IntoElement {
         }
     });
     let paired = move || s.profile.with(Option::is_some);
+    let header = view()
+        .flex_row()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .child(ui::brand())
+        .child(when(
+            move || s.loaded.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .rounded_full()
+                    .bg(move || theme().secondary)
+                    .child(view().size(px(7.0)).rounded_full().bg(move || {
+                        if paired() {
+                            theme().primary
+                        } else {
+                            theme().muted_foreground
+                        }
+                    }))
+                    .child(
+                        text(move || {
+                            s.profile.with(|p| match p.as_ref().map(|p| &p.role) {
+                                None => "Not paired",
+                                Some(Role::Host) => "Invitation creator",
+                                Some(Role::Guest) => "Joined device",
+                            })
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().secondary_foreground),
+                    )
+            },
+        ));
     let page = view()
         .w_full()
-        .max_w(px(720.0))
+        .max_w(px(1000.0))
         .self_center()
-        .p_4()
-        .gap_4()
-        .child(ui::brand())
+        .p(|| px(if ui::wide() { 28.0 } else { 16.0 }))
+        .gap_5()
+        .child(header)
         .child(when(
             move || s.editor.get().is_none() && !s.error.get().is_empty(),
             move || {
-                view().gap_2().child(ui::error(s.error)).child(ui::button(
+                let reload = ui::button(
                     "Reload profile",
-                    false,
+                    Secondary,
                     move || s.busy.get(),
                     move || s.run(s.reload()),
-                ))
+                );
+                view()
+                    .gap_2()
+                    .child(ui::error(s.error))
+                    .child(ui::actions().child(reload))
             },
         ))
         .child(
             when(
                 move || s.loaded.get(),
                 move || {
+                    let overview = when(paired, move || status(s)).otherwise(|| {
+                        ui::hero(
+                            None,
+                            "Pair a device",
+                            "Sync a folder with another device on your local network.",
+                            None,
+                        )
+                    });
+                    let details = view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_4()
+                        .child(folder_card(s))
+                        .child(
+                            when(paired, move || transfer_settings(s))
+                                .otherwise(move || pairing(s)),
+                        );
                     view()
                         .gap_4()
-                        .child(ui::heading(move || {
-                            if paired() {
-                                "Folder sync"
-                            } else {
-                                "Pair a device"
-                            }
-                        }))
-                        .child(when(paired, move || status(s)))
+                        .child(overview)
                         .child(when(
                             move || !s.invitation().is_empty(),
                             move || invitation(s),
                         ))
-                        .child(folder_card(s))
-                        .child(when(paired, move || settings(s)).otherwise(move || pairing(s)))
+                        .child(details)
+                        .child(when(paired, move || activity(s)))
                 },
             )
             .otherwise(|| ui::note("Opening profile…")),
@@ -365,23 +422,46 @@ pub(crate) fn screen(session: Arc<Session>) -> impl IntoElement {
 }
 
 fn invitation(s: Dashboard) -> impl IntoElement {
-    ui::card("Pairing code")
+    let code = view()
+        .w(px(340.0))
+        .max_w(relative(1.0))
+        .flex_grow(1.0)
+        .rounded_lg()
+        .p_3()
+        .bg(move || theme().muted)
+        .child(
+            text(move || s.invitation())
+                .font_family("monospace")
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground)
+                .select_text(),
+        );
+    let copy = ui::button(
+        move || {
+            if s.copied.get() {
+                "Code copied"
+            } else {
+                "Copy code"
+            }
+        },
+        Secondary,
+        move || s.busy.get(),
+        move || s.copy(),
+    );
+    ui::card(Icon::Code, "Pairing code")
         .child(ui::note(
             "Enter this code on the new device, then start sync on both devices.",
         ))
-        .child(ui::heading(move || s.invitation()).select_text())
-        .child(ui::button(
-            move || {
-                if s.copied.get() {
-                    "Code copied"
-                } else {
-                    "Copy code"
-                }
-            },
-            false,
-            move || s.busy.get(),
-            move || s.copy(),
-        ))
+        .child(ui::actions().items_center().child(code).child(copy))
+}
+
+// A pair of cards shares the available width and wraps in reading order on phones.
+fn detail_card(icon: Icon, title: &'static str) -> View {
+    ui::card(icon, title)
+        .w(px(288.0))
+        .max_w(relative(1.0))
+        .flex_grow(1.0)
 }
 
 fn folder_card(s: Dashboard) -> impl IntoElement {
@@ -389,7 +469,7 @@ fn folder_card(s: Dashboard) -> impl IntoElement {
         s.session
             .with(|v| v.app_folder.as_ref() == Some(&s.folder_path()))
     };
-    ui::card("Sync folder")
+    detail_card(Icon::Folder, "Sync folder")
         .child(
             ui::note(move || {
                 if app_folder() {
@@ -403,7 +483,7 @@ fn folder_card(s: Dashboard) -> impl IntoElement {
         .child(when(app_folder, || {
             ui::note("Available in Android’s file picker.")
         }))
-        .child(ui::button(
+        .child(ui::actions().mt(Length::Auto).child(ui::button(
             move || {
                 if s.profile.with(Option::is_some) {
                     "Browse files"
@@ -411,28 +491,29 @@ fn folder_card(s: Dashboard) -> impl IntoElement {
                     "Choose folder"
                 }
             },
-            false,
+            Secondary,
             move || s.busy.get(),
             move || s.folder_action(),
-        ))
+        )))
 }
 
 fn pairing(s: Dashboard) -> impl IntoElement {
-    ui::card("Pairing")
+    detail_card(Icon::Pair, "Device pairing")
         .child(ui::note(
-            "Create an invitation for this folder, or enter a code from the device that created it.",
+            "Invite another device, or join with a code from the invitation creator.",
         ))
         .child(
             ui::actions()
+                .mt(Length::Auto)
                 .child(ui::button(
                     "Create invitation",
-                    true,
+                    Primary,
                     move || s.busy.get(),
                     move || s.run(s.command("invite", String::new())),
                 ))
                 .child(ui::button(
                     "Enter pairing code",
-                    false,
+                    Secondary,
                     move || s.busy.get(),
                     move || s.edit(Some(Editor::Join)),
                 )),
@@ -440,16 +521,18 @@ fn pairing(s: Dashboard) -> impl IntoElement {
 }
 
 fn status(s: Dashboard) -> impl IntoElement {
-    ui::card("Sync status")
-        .child(ui::heading(move || {
-            let live = s.live.get();
-            if live.status == "Up to date" {
-                "Peer synced".into()
-            } else {
-                live.status
-            }
-        }))
-        .child(ui::note(move || {
+    ui::hero(
+        Some("Folder sync"),
+        move || {
+            s.live.with(|live| {
+                if live.status == "Up to date" {
+                    "Peer synced".into()
+                } else {
+                    live.status.clone()
+                }
+            })
+        },
+        move || {
             let Some(p) = s.profile.get() else {
                 return String::new();
             };
@@ -465,61 +548,70 @@ fn status(s: Dashboard) -> impl IntoElement {
                 }
             });
             label
-        }))
-        .child(ui::button(
-            move || {
-                if s.live.with(|l| l.running) {
-                    "Pause sync"
-                } else {
-                    "Start sync"
-                }
-            },
-            true,
-            move || s.busy.get(),
-            move || s.sync(),
-        ))
+        },
+        Some(
+            ui::button(
+                move || {
+                    if s.live.with(|l| l.running) {
+                        "Pause sync"
+                    } else {
+                        "Start sync"
+                    }
+                },
+                OnAccent,
+                move || s.busy.get(),
+                move || s.sync(),
+            )
+            .into_element(),
+        ),
+    )
 }
 
-fn settings(s: Dashboard) -> impl IntoElement {
+fn transfer_settings(s: Dashboard) -> impl IntoElement {
     let locked = move || s.locked();
+    detail_card(Icon::Rules, "Transfer settings")
+        .child(ui::note(move || match s.rules().len() {
+            0 => "Two-way sync for all files.".into(),
+            1 => "1 push rule active.".into(),
+            n => format!("{n} push rules active."),
+        }))
+        .child(when(
+            move || s.live.with(|l| l.running),
+            || ui::note("Pause sync to change settings."),
+        ))
+        .child(
+            ui::actions()
+                .mt(Length::Auto)
+                .child(ui::button(
+                    "Manage push rules",
+                    Secondary,
+                    locked,
+                    move || s.edit(Some(Editor::Rules)),
+                ))
+                .child(when(
+                    move || s.host() && s.invitation().is_empty(),
+                    move || {
+                        ui::button("Add device", Secondary, locked, move || {
+                            s.run(s.command("add-device", String::new()))
+                        })
+                    },
+                ))
+                .child(when(
+                    move || !s.host(),
+                    move || {
+                        ui::button("Connection", Secondary, locked, move || {
+                            s.edit(Some(Editor::Address))
+                        })
+                    },
+                )),
+        )
+}
+
+fn activity(s: Dashboard) -> impl IntoElement {
     view()
         .gap_4()
         .child(
-            ui::card("Transfer settings")
-                .child(ui::note(move || match s.rules().len() {
-                    0 => "Two-way sync for all files.".into(),
-                    1 => "1 push rule active.".into(),
-                    n => format!("{n} push rules active."),
-                }))
-                .child(when(
-                    move || s.live.with(|l| l.running),
-                    || ui::note("Pause sync to change settings."),
-                ))
-                .child(
-                    ui::actions()
-                        .child(ui::button("Manage push rules", false, locked, move || {
-                            s.edit(Some(Editor::Rules))
-                        }))
-                        .child(when(
-                            move || s.host() && s.invitation().is_empty(),
-                            move || {
-                                ui::button("Add device", false, locked, move || {
-                                    s.run(s.command("add-device", String::new()))
-                                })
-                            },
-                        ))
-                        .child(when(
-                            move || !s.host(),
-                            move || {
-                                ui::button("Connection", false, locked, move || {
-                                    s.edit(Some(Editor::Address))
-                                })
-                            },
-                        )),
-                ),
-        )
-        .child(
-            ui::card("Recent activity").child(
+            ui::card(Icon::Activity, "Recent activity").child(
                 ui::note(move || {
                     s.live.with(|l| {
                         if l.activity.is_empty() {
@@ -532,10 +624,10 @@ fn settings(s: Dashboard) -> impl IntoElement {
                 .select_text(),
             ),
         )
-        .child(ui::button(
+        .child(ui::actions().child(ui::button(
             "Change folder or pairing",
-            false,
-            locked,
+            Secondary,
+            move || s.locked(),
             move || {
                 s.run(async move {
                     if confirmed(
@@ -551,7 +643,7 @@ fn settings(s: Dashboard) -> impl IntoElement {
                     Ok(())
                 })
             },
-        ))
+        )))
 }
 
 fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
@@ -560,7 +652,19 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
         Editor::Address => ("192.168.1.20:43174", "Save"),
         Editor::Rules => ("Outbox/**", "Add rule"),
     };
-    let mut body = view().gap_3().p_4().child(ui::heading(mode.title()));
+    let icon = match mode {
+        Editor::Join => Icon::Code,
+        Editor::Rules => Icon::Rules,
+        Editor::Address => Icon::Pair,
+    };
+    let mut body = view().gap_4().p_5().child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(ui::icon_tile(icon))
+            .child(ui::heading(mode.title()).min_w(px(0.0)).flex_shrink(1.0)),
+    );
     if mode == Editor::Address {
         body = body.child(ui::note(
             "Leave blank for automatic LAN discovery. To prefer a device, enter its IPv4 address and port. Use the invitation creator for the first sync.",
@@ -569,7 +673,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
     if mode == Editor::Rules {
         body = body.child(ui::note(if s.host() { "Matching files are removed here after every paired device confirms delivery." } else { "Matching files are removed here after the invitation creator confirms delivery." }))
             .child(each(move || s.rules(), String::clone, move |pattern, _| {
-                ui::button(move || format!("Remove {}", pattern.get()), false, move || s.locked(), move || {
+                ui::button(move || format!("Remove {}", pattern.get()), Secondary, move || s.locked(), move || {
                     let rule = pattern.get_untracked();
                     s.run(async move {
                         if confirmed("Remove this rule?", format!("Two-way sync will resume for {rule}. Archived files can return to this device."), "Remove").await? {
@@ -590,7 +694,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
             ui::actions()
                 .child(ui::button(
                     submit,
-                    true,
+                    Primary,
                     move || {
                         s.locked()
                             || (mode != Editor::Address && s.draft.with(|v| v.trim().is_empty()))
@@ -603,7 +707,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
                     } else {
                         "Cancel"
                     },
-                    false,
+                    Secondary,
                     move || s.busy.get(),
                     move || s.edit(None),
                 )),
@@ -612,15 +716,11 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
         .w_full()
         .max_w(px(480.0))
         .max_h(relative(0.9))
-        .rounded_xl()
+        .rounded_2xl()
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card);
-    let panel = if mode == Editor::Rules {
-        panel.child(scroll().flex_shrink(1.0).child(content))
-    } else {
-        panel.child(content)
-    };
+    let panel = panel.child(scroll().flex_shrink(1.0).child(content));
     dialog()
         .label(mode.title())
         .animation(if nsh_core::element::reduce_motion() {
@@ -640,7 +740,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
                 .p_4()
                 .justify_center()
                 .items_center()
-                .bg(move || theme().background.opacity(0.88))
+                .bg(nsh_core::color::rgb(0x0b201a).to_hsla().opacity(0.56))
                 .child(panel),
         )
 }

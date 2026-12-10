@@ -1,6 +1,6 @@
 # LANSync
 
-LANSync keeps a folder in sync across Linux and Android devices on a local IPv4 network. Each device keeps a local copy. Paired devices automatically choose an online host and exchange changes over encrypted connections.
+LANSync keeps a folder in sync across Linux and Android devices on a local IPv4 network. Each device keeps a local copy and exchanges changes over encrypted connections.
 
 ## Install
 
@@ -28,13 +28,9 @@ Android keeps syncing in the background. Closing the Linux window stops sync.
 
 ## How peers communicate
 
-The invitation creator is the preferred host. Each joining device completes one sync with the creator to receive a signed membership credential and shared file history. **If you're upgrading an existing group, update the devices and sync each one with the original host once.** Existing pairings carry over.
+Sync each new device with the invitation creator once to enroll it. Enrolled devices can sync with each other while the creator is offline. When upgrading an existing group, update all devices and sync each one with the creator once.
 
-If B created the group and goes offline, A and C discover each other on the LAN. Both use the same ordering of device public keys to choose which one accepts connections. Two-way edits and deletions continue to sync. When B returns, it picks up their changes. Independent edits to the same file are reported as conflicts.
-
-Discovery uses encrypted broadcasts on UDP 43173. Each device listens on TCP 43174 by default and advertises its listening port. Devices verify one another’s membership and identity before exchanging files. Keep **Start sync** active on the devices you want to participate.
-
-If broadcasts are blocked, enter a reachable peer’s IPv4 address under **Connection** on a joining device. From the CLI, use `lansync run --connect 192.168.1.20:43174`. Use the invitation creator’s address for the first sync. Subsequent runs can connect to any enrolled device. By default, devices wait five seconds between outgoing rounds. Use `--interval 60` to wait a minute or `--once` for one round (exit codes 0 for success, 1 for an error, 2 for conflicts).
+Peers discover each other on UDP 43173 and listen on TCP 43174 by default. If broadcasts are blocked, enter the creator’s IPv4 address under **Connection** for the first sync. After enrollment, any reachable peer works. From the CLI, run `lansync run --connect 192.168.1.20:43174`. Use `--interval 60` for one round per minute or `--once` for one round (exit codes 0 for success, 1 for an error, 2 for conflicts).
 
 ## What gets synced
 
@@ -46,19 +42,24 @@ To set up one-way delivery, pause the sender and add a pattern such as `Outbox/*
 
 On Linux, keys and sync history live in `$XDG_STATE_HOME/lansync` or `~/.local/state/lansync`. Keep the profile outside the sync folder. Leave the reserved `.lansync-work` directories in place for staging and recovery.
 
-## Build and test
+## Build from source
 
-From the checkout root, build the CLI with Rust 1.88+ and run the engine and multi-device tests.
+1. Start Docker and open this checkout in VS Code with the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers).
+2. Run **Dev Containers: Reopen in Container** from the Command Palette. The first build downloads the Rust, GTK and Android tools and accepts the [Android SDK license](https://developer.android.com/studio/terms).
+3. In the VS Code terminal, run the script for the package you want.
+
+| Build | Command | Output in `dist/` |
+| --- | --- | --- |
+| Linux desktop and CLI | `./packaging/linux.sh` | `LANSync-Linux-amd64.deb` and `LANSync-Linux-x86_64.tar.gz` |
+| Android | `./packaging/android.sh` | `LANSync.apk` |
+
+The container stores the Android signing key in the `lansync-android-signing` Docker volume across rebuilds. To update an APK you signed outside the container, copy its original signing directory’s contents into `~/.local/share/lansync-build/signing/` in the container before building.
+
+Run the CLI, multi-device and GUI tests from the same terminal.
 
 ```sh
 cargo build --locked
 cargo test --locked
-python3 tests/test_sync.py -v
+LANSYNC_BIN="$CARGO_TARGET_DIR/debug/lansync" python3 tests/test_sync.py -v
+cargo test --locked --manifest-path app/Cargo.toml
 ```
-
-The graphical apps use the same Rust engine and a shared NSH interface. For the Linux GUI, install Rust 1.97+, a C/C++ toolchain, pkg-config and the GTK 4.14+ development files. After building the CLI, run `cargo gui` to launch the app. Run `cargo test --locked --manifest-path app/Cargo.toml` for the GUI tests.
-
-Release packages are written to `dist/`.
-
-- For Linux, install Python 3 and `dpkg-deb`, add the `x86_64-unknown-linux-musl` Rust target, and run [packaging/linux.sh](packaging/linux.sh).
-- For Android, install Python 3, zip/unzip and a JDK. Set `ANDROID_HOME` to the SDK with platform 35 and build-tools 35.0.0, `ANDROID_NDK_HOME` to the NDK (r27d), and `NSH_ANDROID_AAR` to the release `nsh.aar` from the [NSH 0.9.0 Android embedding SDK](https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-embed-android.zip). Add the `aarch64-linux-android` and `x86_64-linux-android` Rust targets, then run [packaging/android.sh](packaging/android.sh). Keep the signing directory for future APK updates.

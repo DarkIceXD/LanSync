@@ -23,7 +23,7 @@ with Path(sys.argv[2]).open("w") as out:
         out.write("\nRust standard library\n" + std_notice.read_text())
     if "musl" in sys.argv[1]:
         out.write("\nmusl libc\n" + (Path(__file__).parent/"musl-COPYRIGHT").read_text())
-    elif os.environ.get("ANDROID_NDK_HOME"):
+    elif sys.argv[1].endswith("-android") and os.environ.get("ANDROID_NDK_HOME"):
         notice = Path(os.environ["ANDROID_NDK_HOME"])/"toolchains/llvm/prebuilt/linux-x86_64/sysroot/NOTICE"
         if notice.is_file():
             out.write("\nAndroid NDK runtime\n" + notice.read_text(errors="replace"))

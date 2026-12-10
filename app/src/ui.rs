@@ -1,52 +1,65 @@
 //! Shared controls use NSH's semantic theme roles and native input behavior.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_base::{button as pressable, input, theme};
-use nsh_core::{element::IntoReactive, prelude::*};
+use nsh_core::{
+    canvas::{LineCap, LineJoin},
+    prelude::*,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum ButtonStyle {
+    Primary,
+    Secondary,
+    OnAccent,
+}
 
 pub(crate) fn button(
     label: impl IntoReactive<SharedString>,
-    primary: bool,
+    style: ButtonStyle,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let fill = move || match style {
+        ButtonStyle::Primary => theme().primary,
+        ButtonStyle::Secondary => theme().secondary,
+        ButtonStyle::OnAccent => theme().accent_foreground,
+    };
     pressable()
         .disabled(disabled)
         .on_press(press)
         .min_h(px(44.0))
+        .max_w(relative(1.0))
         .items_center()
         .justify_center()
-        .px_4()
+        .px(|| px(if wide() { 16.0 } else { 8.0 }))
         .py_2()
         .rounded_lg()
-        .border_1()
+        .cursor_pointer()
+        .bg(fill)
         .transition_opacity()
-        .border_color(move || {
-            if primary {
-                theme().primary
-            } else {
-                theme().secondary
-            }
-        })
-        .bg(move || {
-            if primary {
-                theme().primary
-            } else {
-                theme().secondary
-            }
-        })
-        .hover(|s| s.opacity(0.86))
-        .active(|s| s.opacity(0.72))
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.75))
         .disabled_style(|s| s.opacity(0.48))
-        .focus_visible(|s| s.border_color(move || theme().ring))
+        .focus_visible(|s| {
+            s.ring(px(2.0))
+                .ring_color(move || match style {
+                    ButtonStyle::OnAccent => theme().accent_foreground,
+                    _ => theme().ring,
+                })
+                .ring_offset(px(2.0))
+                .ring_offset_color(move || match style {
+                    ButtonStyle::OnAccent => theme().accent,
+                    _ => theme().card,
+                })
+        })
         .child(
             text(label)
+                .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if primary {
-                        theme().primary_foreground
-                    } else {
-                        theme().secondary_foreground
-                    }
+                .text_color(move || match style {
+                    ButtonStyle::Primary => theme().primary_foreground,
+                    ButtonStyle::Secondary => theme().secondary_foreground,
+                    ButtonStyle::OnAccent => theme().accent,
                 }),
         )
 }
@@ -55,32 +68,95 @@ pub(crate) fn heading(label: impl IntoReactive<SharedString>) -> Text {
     text(label)
         .text_xl()
         .font_weight(FontWeight::BOLD)
+        .letter_spacing(px(-0.45))
         .text_color(move || theme().foreground)
 }
 
 pub(crate) fn note(label: impl IntoReactive<SharedString>) -> Text {
     text(label)
-        .text_base()
+        .text_sm()
         .text_color(move || theme().muted_foreground)
 }
 
 pub(crate) fn error(message: Signal<String>) -> impl IntoElement {
-    text(move || message.get()).text_color(move || theme().destructive)
+    view()
+        .p_3()
+        .rounded_lg()
+        .bg(move || theme().destructive.opacity(0.09))
+        .child(
+            text(move || message.get())
+                .text_sm()
+                .text_color(move || theme().destructive),
+        )
 }
 
-pub(crate) fn card(title: &'static str) -> View {
+#[derive(Clone, Copy)]
+pub(crate) enum Icon {
+    Folder,
+    Pair,
+    Rules,
+    Activity,
+    Code,
+}
+
+pub(crate) fn icon_tile(icon: Icon) -> View {
+    let path = match icon {
+        Icon::Folder => {
+            "M2 7 Q2 5 4 5 H9 L12 8 H20 Q22 8 22 10 V18 Q22 20 20 20 H4 Q2 20 2 18 Z M3 10 H21"
+        }
+        Icon::Pair => {
+            "M10 15 L8 17 A4 4 0 0 1 2.4 11.4 L6.4 7.4 A4 4 0 0 1 12 7.4 M14 9 L16 7 A4 4 0 0 1 21.6 12.6 L17.6 16.6 A4 4 0 0 1 12 16.6 M8 14 L16 10"
+        }
+        Icon::Rules => {
+            "M3 7 H6 M12 7 H21 M3 17 H13 M19 17 H21 M12 7 A3 3 0 1 1 6 7 A3 3 0 1 1 12 7 M19 17 A3 3 0 1 1 13 17 A3 3 0 1 1 19 17"
+        }
+        Icon::Activity => "M2 13 H7 L10 5 L14 19 L17 11 H22",
+        Icon::Code => "M9 5 L3 12 L9 19 M15 5 L21 12 L15 19",
+    };
     view()
-        .p_4()
+        .size(px(38.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded_lg()
+        .bg(move || theme().secondary)
+        .child(
+            canvas(move || {
+                Painter::new()
+                    .scale(0.84, 0.84)
+                    .stroke_style(color(theme().secondary_foreground))
+                    .line_width(1.9)
+                    .line_join(LineJoin::Round)
+                    .line_cap(LineCap::Round)
+                    .stroke_svg(path)
+            })
+            .size(px(21.0))
+            .accessible(false),
+        )
+}
+
+pub(crate) fn card(icon: Icon, title: &'static str) -> View {
+    view()
+        .min_w(px(0.0))
+        .p_5()
         .gap_3()
-        .rounded_xl()
+        .rounded_2xl()
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .child(
-            text(title)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(icon_tile(icon))
+                .child(
+                    heading(title)
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .role(AccessibilityRole::Header)
+                        .accessibility_level(2),
+                ),
         )
 }
 
@@ -102,26 +178,77 @@ pub(crate) fn field(
         .value(move || draft.get())
         .on_change(move |v: &str| draft.set(v.into()))
         .on_submit(move |_: &str| submit())
-        .min_h(px(44.0))
+        .min_h(px(48.0))
         .p_3()
         .border_1()
         .rounded_lg()
-        .bg(move || theme().card)
+        .bg(move || theme().muted)
         .text_color(move || theme().foreground)
         .border_color(move || theme().input)
+        .focus(|s| s.border_color(move || theme().ring))
 }
 
-pub(crate) fn brand() -> impl IntoElement {
+pub(crate) fn brand() -> View {
     let mark = STANDARD.encode(include_bytes!("../assets/mark.png"));
     view()
         .flex_row()
         .gap_3()
         .items_center()
-        .child(image(format!("data:image/png;base64,{mark}")).size(px(34.0)))
         .child(
-            text("LANSync")
-                .text_xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().primary),
+            image(format!("data:image/png;base64,{mark}"))
+                .size(px(40.0))
+                .accessible(false),
         )
+        .child(heading("LANSync").text_2xl().letter_spacing(px(-0.85)))
+}
+
+pub(crate) fn wide() -> bool {
+    window().width >= px(660.0)
+}
+
+pub(crate) fn hero(
+    section: Option<&'static str>,
+    title: impl IntoReactive<SharedString>,
+    description: impl IntoReactive<SharedString>,
+    action: Option<AnyElement>,
+) -> View {
+    let mut copy = view().flex_1().min_w(px(0.0)).gap_3();
+    if let Some(section) = section {
+        copy = copy.child(
+            text(section)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().accent_foreground.opacity(0.82)),
+        );
+    }
+    let mut copy = copy
+        .child(
+            text(title)
+                .role(AccessibilityRole::Header)
+                .accessibility_level(1)
+                .text_size(|| px(if wide() { 40.0 } else { 32.0 }))
+                .letter_spacing(px(-1.3))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().accent_foreground),
+        )
+        .child(
+            text(description)
+                .text_base()
+                .max_w(px(420.0))
+                .text_color(move || theme().accent_foreground.opacity(0.86)),
+        );
+    if let Some(action) = action {
+        copy = copy.child(actions().child(action));
+    }
+    view()
+        .min_h(|| px(if wide() { 212.0 } else { 0.0 }))
+        .px(|| px(if wide() { 30.0 } else { 20.0 }))
+        .py_5()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .rounded_2xl()
+        .bg(move || theme().accent)
+        .child(copy)
+        .child(when(wide, crate::artwork::devices))
 }

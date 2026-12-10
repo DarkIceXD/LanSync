@@ -1,6 +1,7 @@
 //! Shared Rust root and sync controller for the Linux and Android hosts.
 #[cfg(target_os = "android")]
 mod android;
+mod artwork;
 mod dashboard;
 mod session;
 mod ui;
@@ -69,7 +70,7 @@ pub fn App() -> impl IntoElement {
     window()
         .id("main")
         .title("LANSync")
-        .default_size(Size::new(px(680.0), px(740.0)))
+        .default_size(Size::new(px(880.0), px(700.0)))
         .content(|| {
             #[cfg(target_os = "linux")]
             let session = desktop_session(None);
