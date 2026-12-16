@@ -1,6 +1,6 @@
 [package]
 name = "lansync-gui"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.97"
 publish = false
@@ -18,9 +18,10 @@ required-features = ["linux-window"]
 linux-window = ["dep:clap", "dep:nsh-platform-linux"]
 
 [dependencies]
+lansync-contract = { path = "../contract" }
 base64 = "0.22"
-nsh-core = { version = "=0.9.0", default-features = false }
-nsh-base = { version = "=0.9.0", default-features = false }
+nsh-core = { version = "=0.10.0", default-features = false }
+nsh-base = { version = "=0.10.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 serde_json = "1"
@@ -30,15 +31,15 @@ rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-nsh-platform-android = { version = "=0.9.0", default-features = false }
+nsh-platform-android = { version = "=0.10.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 clap = { version = "4.5", features = ["derive"], optional = true }
-nsh-platform-linux = { version = "=0.9.0", default-features = false, optional = true }
+nsh-platform-linux = { version = "=0.10.0", default-features = false, optional = true }
 
 [dev-dependencies]
-nsh-engine = { version = "=0.9.0", default-features = false }
-nsh-testing = { version = "=0.9.0", default-features = false }
+nsh-engine = { version = "=0.10.0", default-features = false }
+nsh-testing = { version = "=0.10.0", default-features = false }
 
 [profile.release]
 strip = true

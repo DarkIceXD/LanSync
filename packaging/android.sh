@@ -3,9 +3,9 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 : "${ANDROID_HOME:?Set ANDROID_HOME to the SDK with platform 35 and build-tools 35.0.0}"
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the Android NDK directory}"
-aar=$(realpath "${NSH_ANDROID_AAR:?Set NSH_ANDROID_AAR to nsh.aar from the NSH 0.9.0 Android embedding SDK}")
-printf '%s  %s\n' e8985f29e6ec21350ab67cded56f6841544fb2479001ef098de585331e7230f0 "$aar" | sha256sum --check --status || {
-    echo "NSH_ANDROID_AAR must be the release nsh.aar from NSH v0.9.0." >&2
+aar=$(realpath "${NSH_ANDROID_AAR:?Set NSH_ANDROID_AAR to nsh.aar from the NSH 0.10.0 Android embedding SDK}")
+printf '%s  %s\n' 9fc0b6373dbbbbeab8941216e7a612663763fe2611647b791c57dc67acd41af7 "$aar" | sha256sum --check --status || {
+    echo "NSH_ANDROID_AAR must be the release nsh.aar from NSH v0.10.0." >&2
     exit 1
 }
 cd "$root"

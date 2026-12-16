@@ -23,10 +23,10 @@ RUN curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetoo
     && test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" \
     && rm -rf /tmp/android-tools.zip /root/.android
 
-RUN curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-embed-android.zip -o /tmp/nsh.zip \
+RUN curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-embed-android.zip -o /tmp/nsh.zip \
     && mkdir -p /opt/nsh \
     && unzip -p /tmp/nsh.zip '*nsh.aar' > "$NSH_ANDROID_AAR" \
-    && echo "e8985f29e6ec21350ab67cded56f6841544fb2479001ef098de585331e7230f0  $NSH_ANDROID_AAR" | sha256sum -c - \
+    && echo "9fc0b6373dbbbbeab8941216e7a612663763fe2611647b791c57dc67acd41af7  $NSH_ANDROID_AAR" | sha256sum -c - \
     && rm /tmp/nsh.zip
 
 USER ubuntu

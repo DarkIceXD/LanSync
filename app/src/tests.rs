@@ -3,7 +3,12 @@ use super::*;
 use nsh_core::platform::{Idiom, Os};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, Headless};
-use std::{process::Command, sync::Mutex, time::Duration};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
 use tempfile::tempdir;
 
 fn engine() -> PathBuf {
@@ -31,7 +36,7 @@ fn engine() -> PathBuf {
 }
 
 #[test]
-fn desktop_pairing_rules_sync_and_window_lifecycle() {
+fn desktop_pairing_sync_and_window_lifecycle() {
     let dir = tempdir().unwrap();
     let folder = dir.path().join("sync");
     let session = Session::new(engine(), dir.path().join("profile"), None);
@@ -52,35 +57,58 @@ fn desktop_pairing_rules_sync_and_window_lifecycle() {
     app.press("Copy code").unwrap();
     app.wait_for("Code copied").unwrap();
     assert_eq!(app.screen().clipboard(), Some(code.as_str()));
-    // The engine persists the pin before reporting it on the live stream.
-    let config_file = dir.path().join("profile/config.json");
-    let pair_guest = |slot: Option<usize>, key: u8| {
-        let mut profile: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&config_file).unwrap()).unwrap();
-        let pairing = match slot {
-            Some(i) => &mut profile["additional"][i],
-            None => &mut profile,
+    // Pair real child processes. A committed pin must refresh the invitation
+    // and device count without depending on the wording of a diagnostic.
+    for count in 1..=2 {
+        let invitation = session.profile().unwrap().unwrap().invitation.unwrap();
+        if count == 2 {
+            assert_ne!(invitation, code);
+        }
+        let guest = dir.path().join(format!("guest-{count}"));
+        let mut cli = Command::new(engine());
+        cli.arg("--state").arg(guest.with_extension("state"));
+        let mut join = cli
+            .arg("join")
+            .arg(&guest)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
+        assert!(join.wait().unwrap().success());
+        app.press("Start sync").unwrap();
+        app.wait_for("Waiting for peer").unwrap();
+        let Status::Listening { port } = session.live().status else {
+            panic!("expected a listener")
         };
-        pairing["peer"] = serde_json::json!(vec![key; 32]);
-        std::fs::write(&config_file, serde_json::to_vec(&profile).unwrap()).unwrap();
-        session.report("Paired with device test.");
-    };
-    pair_guest(None, 1);
-    app.wait_for("Add device").unwrap();
-    app.press("Add device").unwrap();
-    app.wait_for("Copy code").unwrap();
-    assert_ne!(
-        session.profile().unwrap().unwrap().invitation.as_deref(),
-        Some(code.as_str())
-    );
-    pair_guest(Some(0), 2);
-    session.report("Sync complete. Conflicts 0");
-    app.wait_for("Peer synced").unwrap();
-    app.wait_for(&format!(
-        "2 paired devices · Last sync {}",
-        session.live().last_sync
-    ))
-    .unwrap();
+        let result = Command::new(engine())
+            .arg("--state")
+            .arg(guest.with_extension("state"))
+            .args(["run", "--once", "--connect", &format!("127.0.0.1:{port}")])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        app.wait_for("Peer synced").unwrap();
+        app.wait_for("Add device").unwrap();
+        assert!(!app.screen().shows(&invitation));
+        if count == 2 {
+            app.wait_for(&format!(
+                "2 paired devices · Last sync {}",
+                session.live().last_sync
+            ))
+            .unwrap();
+        }
+        assert!(!app.screen().enabled("Change folder or pairing").unwrap());
+        app.press("Pause sync").unwrap();
+        app.wait_for("Start sync").unwrap();
+        if count == 1 {
+            app.press("Add device").unwrap();
+            app.wait_for("Copy code").unwrap();
+        }
+    }
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("Change folder or pairing").unwrap();
     assert!(app.screen().shows("Folder sync"));
@@ -108,18 +136,9 @@ fn desktop_pairing_rules_sync_and_window_lifecycle() {
     app.wait_for_gone("id:entry", Duration::from_secs(3))
         .unwrap();
     assert_eq!(session.address().unwrap(), "127.0.0.1:1");
-    app.press("Manage push rules").unwrap();
-    app.type_text("id:entry", "Outbox/**").unwrap();
-    app.press("Add rule").unwrap();
-    app.wait_for("Remove Outbox/**").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Remove".into()));
-    app.press("Remove Outbox/**").unwrap();
-    app.wait_for_gone("Remove Outbox/**", Duration::from_secs(3))
-        .unwrap();
-    app.press("Done").unwrap();
     app.press("Start sync").unwrap();
     app.wait_for("Pause sync").unwrap();
-    assert!(!app.screen().enabled("Manage push rules").unwrap());
+    assert!(!app.screen().enabled("Connection").unwrap());
     app.press("Pause sync").unwrap();
     app.wait_for("Start sync").unwrap();
     app.press_window_close("main").unwrap();

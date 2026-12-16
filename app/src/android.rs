@@ -1,5 +1,5 @@
 //! Android owns permissions, the service lifetime and its notification.
-use super::{SESSION, Session, session::Live};
+use super::{Action, Live, SESSION, Session, Status};
 use anyhow::{Context, Result};
 use jni::{
     JNIEnv,
@@ -7,22 +7,23 @@ use jni::{
     sys::jstring,
 };
 use nsh_core::prelude::Signal;
-use std::{path::Path, sync::Mutex};
+use std::sync::Mutex;
 
 nsh::main!(crate::root());
 
 // The service can be starting or stopping while its child has no PID.
 // Keep the last failure for the next window, even while the app is backgrounded.
-static SERVICE: Mutex<(String, Option<String>)> = Mutex::new((String::new(), None));
+static SERVICE: Mutex<(Option<Status>, Option<String>)> = Mutex::new((None, None));
 
 pub(crate) fn display_live(mut live: Live, error: Signal<String>) -> Live {
     let mut service = SERVICE.lock().unwrap();
     if let Some(message) = service.1.take() {
         error.set(message);
     }
-    if !live.running && !service.0.is_empty() {
-        live.running = true;
-        live.status.clone_from(&service.0);
+    if !live.status.running()
+        && let Some(status) = service.0
+    {
+        live.status = status;
     }
     live
 }
@@ -68,11 +69,11 @@ pub extern "system" fn Java_net_lansync_app_Engine_setRunning(
 ) {
     native(env, |_| {
         let session = SESSION.get().context("LANSync has not initialized")?;
-        session.action(
-            if running != 0 { "start" } else { "pause" },
-            "",
-            Path::new(""),
-        )?;
+        session.action(if running != 0 {
+            Action::Start
+        } else {
+            Action::Pause
+        })?;
         Ok(())
     });
 }
@@ -86,7 +87,7 @@ pub extern "system" fn Java_net_lansync_app_Engine_nextStatus(
     native(env, |env| {
         let previous: String = env.get_string(&previous)?.into();
         let session = SESSION.get().context("LANSync has not initialized")?;
-        match session.wait_for_status(&previous) {
+        match session.supervisor.wait_for_status(&previous) {
             Some(status) => Ok(env.new_string(status)?.into_raw()),
             None => Ok(std::ptr::null_mut()),
         }
@@ -97,12 +98,17 @@ pub extern "system" fn Java_net_lansync_app_Engine_nextStatus(
 pub extern "system" fn Java_net_lansync_app_Engine_serviceState(
     env: JNIEnv,
     _: JClass,
-    phase: JString,
+    phase: jni::sys::jint,
     failure: JString,
 ) {
     native(env, |env| {
         let mut service = SERVICE.lock().unwrap();
-        service.0 = env.get_string(&phase)?.into();
+        service.0 = match phase {
+            0 => None,
+            1 => Some(Status::Starting),
+            2 => Some(Status::Stopping),
+            _ => anyhow::bail!("Unknown service phase"),
+        };
         if !failure.is_null() {
             service.1 = Some(env.get_string(&failure)?.into());
         }

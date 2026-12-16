@@ -1,6 +1,6 @@
 //! All peer paths are resolved one component at a time below an open directory.
 //! A displaced file stays recoverable until its replacement is durable.
-use crate::state::valid_hash;
+use crate::model::{valid_hash, MAX_PATHS};
 use anyhow::{bail, ensure, Context, Result};
 use data_encoding::HEXLOWER;
 use rand::random;
@@ -18,7 +18,6 @@ use std::{
 };
 
 const WORK: &str = ".lansync-work";
-pub const MAX_PATHS: usize = 100_000;
 
 pub fn check_path(path: &str) -> Result<()> {
     ensure!(
@@ -338,7 +337,8 @@ impl Tree {
             Err(e) => Err(e),
         }
     }
-    pub fn scan(&self) -> Result<BTreeMap<String, String>> {
+    pub fn scan(&self) -> Result<(BTreeMap<String, String>, u64)> {
+        let mut bytes = 0u64;
         let mut files = BTreeMap::new();
         let mut directories = vec![String::new()];
         while let Some(prefix) = directories.pop() {
@@ -372,13 +372,14 @@ impl Tree {
                     FileType::RegularFile => {
                         ensure!(files.len() < MAX_PATHS, "too many files");
                         let hash = hash_file(&regular(&dir, &name)?)?;
+                        bytes = bytes.saturating_add(stat.st_size as u64);
                         files.insert(path, hash);
                     }
                     _ => (),
                 }
             }
         }
-        Ok(files)
+        Ok((files, bytes))
     }
     pub fn incoming(&self, path: &str) -> Result<Incoming> {
         let (parent, name) = self.parent(path, true)?;
@@ -404,23 +405,6 @@ impl Tree {
             work_dir(&parent, Some(self.id), true)?.context("missing work directory")?;
         let saved = claim(&parent, &work, name, hash)?;
         remove(&saved, name)
-    }
-
-    pub fn verify_durable(&self, path: &str, expected: &str) -> Result<()> {
-        let (parent, name) = self.parent(path, false)?;
-        let file = regular(&parent, name)?;
-        let verified = revision(&file)?;
-        ensure!(
-            hash_file(&file)? == expected,
-            "destination changed during delivery"
-        );
-        file.sync_all()?;
-        parent.sync_all()?;
-        ensure!(
-            revision(&regular(&parent, name)?)? == verified,
-            "destination changed before acknowledgment"
-        );
-        Ok(())
     }
 }
 
@@ -524,7 +508,7 @@ mod tests {
         let _saved = claim(&tree.dir, &work, "item", &hash)?;
         // Model a process stopping after capture, then an editor reusing the name.
         fs::write(root.join("item"), "new")?;
-        let files = tree.scan()?;
+        let (files, _) = tree.scan()?;
         assert_eq!(fs::read(root.join("item"))?, b"new");
         assert!(files
             .iter()

@@ -22,5 +22,6 @@ final class Engine {
       throws IOException;
   static native void setRunning(boolean running) throws IOException;
   static native String nextStatus(String previous) throws IOException;
-  static native void serviceState(String pendingStatus, String failure);
+  static final int IDLE = 0, STARTING = 1, STOPPING = 2;
+  static native void serviceState(int phase, String failure);
 }

@@ -1,65 +1,123 @@
 # LANSync
 
-LANSync keeps a folder in sync across Linux and Android devices on a local IPv4 network. Each device keeps a local copy and exchanges changes over encrypted connections.
+LANSync keeps a folder in sync across Linux and Android devices on the same local IPv4 network. Each device has its own copy. Edits and deletions travel both ways over encrypted connections.
+
 
 ## Install
 
 | Platform | Installation |
 | --- | --- |
-| Android 8+ (ARM64 or x86-64) | Open `LANSync.apk` on the device and follow the installation prompt. |
-| Debian or Ubuntu (x86-64, GTK 4.14+) | Run `sudo apt install ./LANSync-Linux-amd64.deb`. Launch **LANSync** from the applications menu or use `lansync` in a terminal. |
-| Other x86-64 Linux distributions (GTK 4.14+) | Extract `LANSync-Linux-x86_64.tar.gz` and launch `LANSync/lansync-gui`. |
+| Android 8+ (ARM64 or x86-64) | Open `LANSync.apk`. |
+| Debian or Ubuntu (x86-64) | Run `sudo apt install ./LANSync-Linux-amd64.deb`. |
+| Other x86-64 Linux distributions | Extract `LANSync-Linux-x86_64.tar.gz` and run `LANSync/lansync-gui`. |
 
-On Android, the default **LANSync files** folder appears in the system file picker and needs no storage permission. Uninstalling the app deletes this folder. To sync an existing folder, select **Choose folder → Choose a shared folder** and pick a writable subfolder on primary shared storage. On Android 11+, this option requires **All files access**.
+The Linux app requires GTK 4.14+. On Android, **LANSync files** needs no storage permission. **Uninstalling the app deletes this folder.** To use an existing folder, select **Choose folder → Choose a shared folder**. Android 11+ requires **All files access** for shared folders.
 
-## Pair devices
+## Pair your devices
 
-Choose a local folder on each device. The folder names can differ. On Linux, the app and CLI share the same default profile.
+1. Choose a folder on each device. The folder names can differ.
+2. On the first device, select **Create invitation**. Share the single-use code privately.
+3. On the second device, select **Enter pairing code** and paste the code.
+4. Select **Start sync** on both devices and let the first sync finish.
 
-| Step | In the app | In the terminal |
-| --- | --- | --- |
-| 1. Create the group | Select **Create invitation**. | Run `lansync invite "$HOME/Sync"`. |
-| 2. Join the group | Select **Enter pairing code** and paste the invitation code. | Run `lansync join "$HOME/Sync"` and paste the code at the prompt. |
-| 3. Start both devices | Select **Start sync** on each. | Run `lansync run` on each and leave it running. |
+To add another device, pause sync on the invitation creator, select **Add device**, then repeat steps 3 and 4.
 
-Share each code privately. The first guest to authenticate with it claims the invitation. To add another guest, pause the device that created the group (**Pause sync** or Ctrl-C), select **Add device** or run `lansync add-device`, then repeat steps 2 and 3 with the new guest.
+Android syncs in the background. Closing the Linux window stops sync.
 
-Android keeps syncing in the background. Closing the Linux window stops sync.
+## How syncing works
 
-## How peers communicate
+Each new device syncs with the invitation creator once. After that, any two enrolled devices can sync directly. They compare file contents and version histories before transferring changes.
 
-Sync each new device with the invitation creator once to enroll it. Enrolled devices can sync with each other while the creator is offline. When upgrading an existing group, update all devices and sync each one with the creator once.
+For example, a tablet can pass a phone edit to a laptop even if the phone and laptop are never online together.
 
-Peers discover each other on UDP 43173 and listen on TCP 43174 by default. If broadcasts are blocked, enter the creator’s IPv4 address under **Connection** for the first sync. After enrollment, any reachable peer works. From the CLI, run `lansync run --connect 192.168.1.20:43174`. Use `--interval 60` for one round per minute or `--once` for one round (exit codes 0 for success, 1 for an error, 2 for conflicts).
+```mermaid
+sequenceDiagram
+    participant L as Laptop (creator)
+    participant P as Phone
+    participant T as Tablet
+    Note over L,T: All three have the same notes.txt
+    Note over L: Laptop goes offline
+    P->>P: Edit notes.txt
+    P->>T: Sync the edit
+    Note over P: Phone goes offline
+    Note over L: Laptop comes back online
+    T->>L: Sync the phone's edit
+    Note over L,T: All three now have the edited file
+```
 
-## What gets synced
+LANSync syncs regular files with UTF-8 paths, including hidden files. It skips empty directories, symbolic links and filesystem metadata.
 
-- **Two-way sync** propagates new files, edits and deletions in either direction, including changes made offline. LANSync syncs regular files with UTF-8 paths, including hidden files. It skips empty directories, symbolic links and filesystem metadata.
-- **Conflicts** arise when both sides change the same path differently, including when one side edits a file and the other deletes it. LANSync preserves both sides and continues syncing other files. To resolve a conflict, save any version you want to keep under a new name, then give the original file identical contents on both devices or delete it on both.
-- **One-way delivery** removes a matching file from the sender after the recipient verifies its contents and acknowledges delivery. One-way deliveries keep their original recipients during failover. A joining device waits for the invitation creator’s receipt. The creator waits for every paired device, including offline devices. An interrupted delivery is retried. A destination with different contents produces a conflict.
+## What if two devices edit the same file offline?
 
-To set up one-way delivery, pause the sender and add a pattern such as `Outbox/**` under **Manage push rules**, or run `lansync rules --add 'Outbox/**'`. Resume sync to deliver matching files, including ones already present. Configure the rule only on the sender. Removing it restores two-way sync, so previously delivered files can return.
+**Neither device wins automatically.** LANSync compares the two versions’ histories. File timestamps don’t break ties.
 
-On Linux, keys and sync history live in `$XDG_STATE_HOME/lansync` or `~/.local/state/lansync`. Keep the profile outside the sync folder. Leave the reserved `.lansync-work` directories in place for staging and recovery.
+```mermaid
+flowchart TD
+    A{"Same contents or both deleted?"}
+    A -->|Yes| B["Combine histories without copying data"]
+    A -->|No| C{"Does one version build on the other?"}
+    C -->|Yes| D["Apply the newer edit or deletion"]
+    C -->|No| E["Flag a conflict and keep each side as it is"]
+```
 
-## Build from source
+Independent edits that produce different files conflict, even on different lines. An edit and a deletion also conflict. Each device keeps its local state while other files continue syncing.
 
-1. Start Docker and open this checkout in VS Code with the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers).
-2. Run **Dev Containers: Reopen in Container** from the Command Palette. The first build downloads the Rust, GTK and Android tools and accepts the [Android SDK license](https://developer.android.com/studio/terms).
-3. In the VS Code terminal, run the script for the package you want.
+**To resolve it**, save any extra versions under new names. Make the original file identical on all affected devices, or delete it everywhere. Sync again.
 
-| Build | Command | Output in `dist/` |
-| --- | --- | --- |
-| Linux desktop and CLI | `./packaging/linux.sh` | `LANSync-Linux-amd64.deb` and `LANSync-Linux-x86_64.tar.gz` |
-| Android | `./packaging/android.sh` | `LANSync.apk` |
+## Reference
 
-The container stores the Android signing key in the `lansync-android-signing` Docker volume across rebuilds. To update an APK you signed outside the container, copy its original signing directory’s contents into `~/.local/share/lansync-build/signing/` in the container before building.
+<details>
+<summary>Linux CLI and connection troubleshooting</summary>
 
-Run the CLI, multi-device and GUI tests from the same terminal.
+The app and CLI share a profile.
+
+| Device | Command |
+| --- | --- |
+| First | `lansync invite "$HOME/Sync"` |
+| Joining | `lansync join "$HOME/Sync"` and paste the code |
+| Both | `lansync run` |
+| Creator, after stopping with Ctrl-C | `lansync add-device` |
+
+Discovery uses UDP 43173. Sync uses TCP 43174 by default. If discovery fails, enter the creator's address under **Connection** on the joining device, or run `lansync run --connect 192.168.1.20:43174`. After the first sync, any reachable group member works.
+
+- `--interval 60` runs a round every minute.
+- `--once` runs one round. Exit codes are 0 for success, 1 for errors and 2 for conflicts.
+- `--events=jsonl` writes events to stdout. `--stats` writes timing and transfer statistics to stderr.
+
+</details>
+
+<details>
+<summary>Storage and recovery</summary>
+
+Keep the Linux profile outside the synced folder. Keys and history live in `$XDG_STATE_HOME/lansync` or `~/.local/state/lansync`. Leave `.lansync-work` directories in place for recovery.
+
+Each history index supports 100,000 paths, including deletion records. Peers check this limit before transferring files.
+
+</details>
+
+<details>
+<summary>Build and test</summary>
+
+Start Docker. In VS Code, use [Dev Containers](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) → **Reopen in Container**. The first build accepts the [Android SDK license](https://developer.android.com/studio/terms). Rebuild older containers for NSH 0.10.0.
+
+Run `./packaging/linux.sh` or `./packaging/android.sh` in the container. Packages appear in `dist/`.
+
+Android updates require the original signing key. The container keeps it in the `lansync-android-signing` volume. For an existing external key, copy the signing directory's contents into `~/.local/share/lansync-build/signing/` before building.
 
 ```sh
 cargo build --locked
 cargo test --locked
-LANSYNC_BIN="$CARGO_TARGET_DIR/debug/lansync" python3 tests/test_sync.py -v
+LANSYNC_BIN="${CARGO_TARGET_DIR:-target}/debug/lansync" python3 tests/test_sync.py -v
 cargo test --locked --manifest-path app/Cargo.toml
 ```
+
+For large history tests and benchmarks, use a release build.
+
+```sh
+cargo build --release --locked
+export LANSYNC_BIN="${CARGO_TARGET_DIR:-target}/release/lansync"
+LANSYNC_LARGE_TESTS=1 python3 tests/test_sync.py -v
+python3 -B tests/benchmark_sync.py --stats
+```
+
+</details>

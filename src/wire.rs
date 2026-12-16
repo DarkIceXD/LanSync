@@ -1,9 +1,12 @@
-use crate::state::{Config, Side, Store};
+use crate::{
+    identity::{builder, key},
+    model::ConnectionSide,
+    profile::Config,
+};
 use anyhow::{ensure, Context, Result};
-use hkdf::Hkdf;
+use lansync_contract::ProfileRole;
 use serde::{de::DeserializeOwned, Serialize};
-use sha2::Sha256;
-use snow::{Builder, HandshakeState, TransportState};
+use snow::{HandshakeState, TransportState};
 use std::{
     io::{Read, Write},
     net::TcpStream,
@@ -12,20 +15,6 @@ use std::{
 
 pub const CHUNK: usize = 48 * 1024;
 const MAX_RECORD: usize = 65535;
-
-pub fn key(secret: &[u8], purpose: &[u8]) -> [u8; 32] {
-    let mut key = [0; 32];
-    Hkdf::<Sha256>::new(Some(b"lansync/v1"), secret)
-        .expand(purpose, &mut key)
-        .unwrap();
-    key
-}
-
-pub fn builder() -> Result<Builder<'static>> {
-    Ok(Builder::new(
-        "Noise_XXpsk0_25519_ChaChaPoly_SHA256".parse()?,
-    ))
-}
 
 fn send_record(socket: &mut TcpStream, body: &[u8]) -> Result<()> {
     let len = u16::try_from(body.len())?;
@@ -45,12 +34,12 @@ fn read_record(socket: &mut TcpStream, buffer: &mut [u8]) -> Result<usize> {
     Ok(size)
 }
 
-const GROUP: &[u8] = b"lansync/group/1";
+const GROUP: &[u8] = b"lansync/group/3";
 
 fn handshake(
     config: &Config,
     secret: &[u8],
-    side: Side,
+    side: ConnectionSide,
     protocol: &[u8],
 ) -> Result<HandshakeState> {
     let psk = key(secret, b"handshake");
@@ -59,13 +48,17 @@ fn handshake(
         .local_private_key(&config.private_key)
         .psk(0, &psk);
     Ok(match side {
-        Side::Guest => builder.build_initiator()?,
-        Side::Host => builder.build_responder()?,
+        ConnectionSide::Initiator => builder.build_initiator()?,
+        ConnectionSide::Responder => builder.build_responder()?,
     })
 }
 
-pub enum Session {
-    Invitation(usize),
+pub enum Authenticated {
+    Invitation {
+        slot: usize,
+        remote: [u8; 32],
+        new_pin: bool,
+    },
     Group([u8; 32]),
 }
 
@@ -79,16 +72,15 @@ pub struct Channel {
 impl Channel {
     pub fn pair(
         mut socket: TcpStream,
-        store: &Store,
-        config: &mut Config,
-        side: Side,
-    ) -> Result<(Self, Session)> {
+        config: &Config,
+        side: ConnectionSide,
+    ) -> Result<(Self, Authenticated)> {
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(Duration::from_secs(8)))?;
         socket.set_write_timeout(Some(Duration::from_secs(8)))?;
         let mut cipher = [0; 256];
         let mut payload = [0; 256];
-        let first = if side == Side::Host {
+        let first = if side == ConnectionSide::Responder {
             let n = read_record(&mut socket, &mut cipher)?;
             Some(&cipher[..n])
         } else {
@@ -110,12 +102,12 @@ impl Channel {
             )
         } else if let Some(record) = first {
             ensure!(
-                config.side == Side::Host,
+                config.role == ProfileRole::Creator,
                 "pair with the invitation creator first"
             );
             let mut matched = None;
             for (slot, pair) in config.pairings().enumerate() {
-                let mut candidate = handshake(config, &pair.secret, side, b"lansync/protocol/1")?;
+                let mut candidate = handshake(config, &pair.secret, side, b"lansync/protocol/3")?;
                 if let Ok(n) = candidate.read_message(record, &mut payload) {
                     ensure!(n == 0, "unexpected handshake payload");
                     matched = Some((Some(slot), pair.peer, candidate));
@@ -127,7 +119,7 @@ impl Channel {
             (
                 Some(0),
                 config.primary.peer,
-                handshake(config, &config.primary.secret, side, b"lansync/protocol/1")?,
+                handshake(config, &config.primary.secret, side, b"lansync/protocol/3")?,
             )
         };
         while !hs.is_handshake_finished() {
@@ -158,23 +150,17 @@ impl Channel {
             cipher: vec![0; MAX_RECORD],
         };
         let session = if let Some(slot) = slot {
-            if pin.is_none() {
-                config.pin(slot, remote)?;
-                store
-                    .save("config.json", config)
-                    .context("persisting the paired device identity")?;
-                eprintln!(
-                    "Paired with device {}.",
-                    data_encoding::HEXLOWER.encode(&remote[..8])
-                );
+            Authenticated::Invitation {
+                slot,
+                remote,
+                new_pin: pin.is_none(),
             }
-            Session::Invitation(slot)
         } else {
             let membership = config.membership.as_ref().context("missing membership")?;
             channel.write_json(&membership.certificate)?;
             membership.verify(&remote, &channel.read_json()?)?;
             ensure!(remote != config.identity(), "connected to this device");
-            Session::Group(remote)
+            Authenticated::Group(remote)
         };
         Ok((channel, session))
     }

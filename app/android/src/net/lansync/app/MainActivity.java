@@ -33,7 +33,7 @@ public final class MainActivity extends Activity {
           .setPositiveButton("Close", (dialog, button) -> finish()).show();
       return;
     }
-    if (notificationPending) Engine.serviceState("Starting sync", null);
+    if (notificationPending) Engine.serviceState(Engine.STARTING, null);
     nsh = new NshView(this);
     nsh.setErrorListener(message -> new AlertDialog.Builder(this)
         .setTitle("Could not open LANSync").setMessage(message).setPositiveButton("Close", null).show());
@@ -71,7 +71,7 @@ public final class MainActivity extends Activity {
             && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             && !getPreferences(0).getBoolean("noticeAsked", false)) {
           notificationPending = true;
-          Engine.serviceState("Starting sync", null);
+          Engine.serviceState(Engine.STARTING, null);
           getPreferences(0).edit().putBoolean("noticeAsked", true).apply();
           requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, NOTICES);
         } else startSync();
@@ -88,9 +88,9 @@ public final class MainActivity extends Activity {
   private void startSync() {
     try {
       startForegroundService(new Intent(this, SyncService.class));
-      Engine.serviceState("Starting sync", null);
+      Engine.serviceState(Engine.STARTING, null);
     } catch (RuntimeException e) {
-      Engine.serviceState("", e.toString());
+      Engine.serviceState(Engine.IDLE, e.toString());
     }
   }
 
@@ -101,7 +101,7 @@ public final class MainActivity extends Activity {
   }
 
   @Override protected void onDestroy() {
-    if (notificationPending && isFinishing()) Engine.serviceState("", null);
+    if (notificationPending && isFinishing()) Engine.serviceState(Engine.IDLE, null);
     if (nsh != null) nsh.destroy();
     super.onDestroy();
   }

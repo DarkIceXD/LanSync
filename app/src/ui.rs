@@ -94,7 +94,7 @@ pub(crate) fn error(message: Signal<String>) -> impl IntoElement {
 pub(crate) enum Icon {
     Folder,
     Pair,
-    Rules,
+    Settings,
     Activity,
     Code,
 }
@@ -107,7 +107,7 @@ pub(crate) fn icon_tile(icon: Icon) -> View {
         Icon::Pair => {
             "M10 15 L8 17 A4 4 0 0 1 2.4 11.4 L6.4 7.4 A4 4 0 0 1 12 7.4 M14 9 L16 7 A4 4 0 0 1 21.6 12.6 L17.6 16.6 A4 4 0 0 1 12 16.6 M8 14 L16 10"
         }
-        Icon::Rules => {
+        Icon::Settings => {
             "M3 7 H6 M12 7 H21 M3 17 H13 M19 17 H21 M12 7 A3 3 0 1 1 6 7 A3 3 0 1 1 12 7 M19 17 A3 3 0 1 1 13 17 A3 3 0 1 1 19 17"
         }
         Icon::Activity => "M2 13 H7 L10 5 L14 19 L17 11 H22",

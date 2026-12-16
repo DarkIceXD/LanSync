@@ -50,7 +50,7 @@ public final class SyncService extends Service {
       return START_NOT_STICKY;
     }
     if (worker != null) return START_NOT_STICKY;
-    Engine.serviceState("Starting sync", null);
+    Engine.serviceState(Engine.STARTING, null);
     getSystemService(NotificationManager.class)
         .createNotificationChannel(
             new NotificationChannel(CHANNEL, "Folder sync", NotificationManager.IMPORTANCE_LOW));
@@ -76,7 +76,7 @@ public final class SyncService extends Service {
         if (stopping) return;
         Engine.setRunning(true);
       }
-      Engine.serviceState("Stopping sync", null);
+      Engine.serviceState(Engine.STOPPING, null);
       String previous = "";
       String status;
       while ((status = Engine.nextStatus(previous)) != null) {
@@ -84,7 +84,7 @@ public final class SyncService extends Service {
         previous = status;
       }
     } catch (Exception e) {
-      Engine.serviceState("Stopping sync", e.toString());
+      Engine.serviceState(Engine.STOPPING, e.toString());
     } finally {
       if (multicast != null && multicast.isHeld()) multicast.release();
       if (wake != null && wake.isHeld()) wake.release();
@@ -101,14 +101,14 @@ public final class SyncService extends Service {
     stopping = true;
     if (worker != null) {
       try { Engine.setRunning(false); }
-      catch (IOException e) { Engine.serviceState("Stopping sync", e.toString()); }
+      catch (IOException e) { Engine.serviceState(Engine.STOPPING, e.toString()); }
     }
   }
 
   @Override
   public void onDestroy() {
     stopEngine();
-    Engine.serviceState("", null);
+    Engine.serviceState(Engine.IDLE, null);
     super.onDestroy();
   }
 

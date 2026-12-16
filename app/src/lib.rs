@@ -4,6 +4,7 @@ mod android;
 mod artwork;
 mod dashboard;
 mod session;
+mod supervisor;
 mod ui;
 
 use anyhow::Context;
@@ -11,10 +12,11 @@ use nsh_core::{
     element::{Root, desktop::window},
     prelude::*,
 };
-pub use session::Session;
+pub use session::{Action, Session};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+pub use supervisor::{Live, Status};
 
 static SESSION: OnceLock<Arc<Session>> = OnceLock::new();
 

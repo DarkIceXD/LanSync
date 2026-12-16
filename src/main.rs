@@ -1,14 +1,18 @@
+mod discovery;
 mod files;
+mod identity;
+mod model;
 mod network;
-mod state;
+mod profile;
+mod report;
+mod store;
 mod sync;
 mod wire;
 
 use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
-use state::{
-    compile_rules, default_state, display_code, make_code, parse_code, Config, Side, Store,
-};
+use lansync_contract::ProfileRole;
+use profile::{default_state, display_code, make_code, parse_code, read_profile};
 use std::{
     io::{self, IsTerminal},
     net::SocketAddrV4,
@@ -16,6 +20,7 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
+use store::Store;
 
 #[derive(Parser)]
 #[command(
@@ -32,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Forget this stopped device's pairing, rules, and sync history.
+    /// Forget this stopped device's pairing and sync history.
     Unpair,
     /// Read profile details for the GUI, including while sync is active.
     Profile {
@@ -44,20 +49,11 @@ enum Command {
         peer_count: bool,
     },
     /// Configure the first device and print a secret pairing code.
-    Invite {
-        folder: PathBuf,
-        /// Deliver matching files one way and delete the source after acknowledgment. Repeatable.
-        #[arg(long = "push", value_name = "GLOB")]
-        push: Vec<String>,
-    },
+    Invite { folder: PathBuf },
     /// Print a one-device invitation for this host’s existing folder while sync is stopped.
     AddDevice,
     /// Configure a joining device. Paste the pairing code at the prompt or via stdin.
-    Join {
-        folder: PathBuf,
-        #[arg(long = "push", value_name = "GLOB")]
-        push: Vec<String>,
-    },
+    Join { folder: PathBuf },
     /// Sync with available devices, automatically choosing a host on the LAN.
     Run {
         /// TCP listening port (default: 43174 when available).
@@ -75,13 +71,12 @@ enum Command {
         /// Print a completion event after each successful scan.
         #[arg(long)]
         report: bool,
-    },
-    /// List or change this device's push rules while its sync process is stopped.
-    Rules {
-        #[arg(long, conflicts_with = "remove", value_name = "GLOB")]
-        add: Option<String>,
-        #[arg(long, value_name = "GLOB")]
-        remove: Option<String>,
+        /// Write per-round timings and outgoing manifest statistics to stderr.
+        #[arg(long)]
+        stats: bool,
+        /// Stream versioned engine events on stdout. Diagnostics remain on stderr.
+        #[arg(long, value_enum, conflicts_with = "report")]
+        events: Option<report::Format>,
     },
 }
 
@@ -96,24 +91,10 @@ fn app() -> Result<usize> {
         peer_count,
     } = cli.command
     {
-        let path = state.join("config.json");
-        if !path.try_exists()? {
-            println!("null");
-            return Ok(0);
-        }
-        let config: Config = serde_json::from_reader(std::fs::File::open(path)?)?;
-        let count = config.peer_count();
-        let code = config
-            .pending()
-            .filter(|_| invitation && config.side == Side::Host);
-        let mut profile = serde_json::json!({
-            "folder": config.root, "role": config.side, "paired": count > 0,
-            "push": config.push, "invitation": code.map(|p| display_code(&p.secret)),
-        });
-        if peer_count {
-            profile["peer_count"] = count.into();
-        }
-        println!("{profile}");
+        println!(
+            "{}",
+            serde_json::to_string(&read_profile(&state, invitation, peer_count)?)?
+        );
         return Ok(0);
     }
     let store = Store::open(&state)?;
@@ -121,15 +102,15 @@ fn app() -> Result<usize> {
         Command::Profile { .. } => unreachable!(),
         Command::AddDevice => println!("{}", display_code(&store.invite_device()?)),
         Command::Unpair => store.unpair()?,
-        Command::Invite { folder, push } => {
+        Command::Invite { folder } => {
             let secret = make_code();
-            store.init(&folder, Side::Host, secret, push)?;
+            store.init(&folder, ProfileRole::Creator, secret)?;
             println!("{}", display_code(&secret));
             eprintln!(
                 "Share this code privately with the other device, then run lansync run on both."
             );
         }
-        Command::Join { folder, push } => {
+        Command::Join { folder } => {
             let code = if io::stdin().is_terminal() {
                 rpassword::prompt_password("Pairing code: ")?
             } else {
@@ -137,7 +118,7 @@ fn app() -> Result<usize> {
                 io::stdin().read_line(&mut line)?;
                 line
             };
-            store.init(&folder, Side::Guest, parse_code(&code)?, push)?;
+            store.init(&folder, ProfileRole::Joined, parse_code(&code)?)?;
             eprintln!("Ready. Start lansync run on both devices to pair and sync.");
         }
         Command::Run {
@@ -146,6 +127,8 @@ fn app() -> Result<usize> {
             interval,
             once,
             report,
+            stats,
+            events,
         } => {
             if let Ok(parent) = std::env::var("LANSYNC_SUPERVISOR_PID") {
                 use rustix::process::{getppid, set_parent_process_death_signal, Signal};
@@ -157,33 +140,17 @@ fn app() -> Result<usize> {
             }
             return network::run(
                 &store,
-                store.load("config.json")?,
+                store.config()?,
                 port,
                 connect,
                 Duration::from_secs(interval),
                 once,
-                report,
+                report::Reporter {
+                    events,
+                    report,
+                    stats,
+                },
             );
-        }
-        Command::Rules { add, remove } => {
-            let mut config: Config = store.load("config.json")?;
-            if let Some(pattern) = add {
-                if !config.push.contains(&pattern) {
-                    config.push.push(pattern);
-                }
-                compile_rules(&config.push)?;
-                store.save("config.json", &config)?;
-            } else if let Some(pattern) = remove {
-                ensure!(config.push.contains(&pattern), "rule does not exist");
-                config.push.retain(|p| *p != pattern);
-                store.save("config.json", &config)?;
-            }
-            if config.push.is_empty() {
-                println!("No push rules.");
-            }
-            for rule in config.push {
-                println!("{rule}");
-            }
         }
     }
     Ok(0)

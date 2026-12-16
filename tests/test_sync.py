@@ -33,11 +33,9 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr)
         return result
 
-    def configure(self, host_rules=(), guest_rules=()):
-        def flags(rules):
-            return [arg for rule in rules for arg in ("--push", rule)]
-        code = self.cli("host", "invite", self.host, *flags(host_rules)).stdout
-        self.cli("guest", "join", self.guest, *flags(guest_rules), code=code)
+    def configure(self):
+        code = self.cli("host", "invite", self.host).stdout
+        self.cli("guest", "join", self.guest, code=code)
         return code
 
     @contextlib.contextmanager
@@ -69,7 +67,7 @@ class SyncTests(unittest.TestCase):
         self.assertIsNone(json.loads(self.cli("host", "profile").stdout)["invitation"])
         pending = json.loads(self.cli("host", "profile", "--invitation").stdout)
         self.assertEqual(pending["invitation"], code.strip())
-        self.assertEqual(set(pending), {"invitation", "paired", "role", "folder", "push"})
+        self.assertEqual(set(pending), {"invitation", "paired", "role", "folder"})
         (self.host / "preserved").write_text("data")
         with self.server() as port:
             self.sync(port)
@@ -81,6 +79,96 @@ class SyncTests(unittest.TestCase):
         self.assertIsNone(json.loads(self.cli("host", "profile").stdout))
         self.assertEqual((self.host / "preserved").read_text(), "data")
         self.assertNotEqual(self.cli("host", "invite", self.host).stdout, code)
+
+    def test_versioned_events_follow_durable_pairing_and_transfer(self):
+        code = self.configure()
+        (self.host / "notes").write_text("first")
+        with self.server() as port:
+            def events(status):
+                result = self.cli("guest", "run", "--once", "--events=jsonl",
+                                  "--connect", f"127.0.0.1:{port}", status=status)
+                self.assertNotIn(code.strip(), result.stdout)
+                rows = [json.loads(row) for row in result.stdout.splitlines()]
+                self.assertTrue(all(row["version"] == 1 for row in rows))
+                return rows
+
+            first = events(0)
+            self.assertEqual([row["event"] for row in first],
+                             ["peer_pinned", "received", "round_completed"])
+            self.assertEqual(first[1]["path"], "notes")
+            self.assertEqual(first[-1]["conflicts"], 0)
+            (self.host / "notes").write_text("second")
+            (self.guest / "notes").write_text("third")
+            conflict = events(2)
+            self.assertEqual([row["event"] for row in conflict], ["conflict", "round_completed"])
+            self.assertEqual(conflict[-1]["conflicts"], 1)
+
+    @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale history test")
+    def test_disjoint_tombstones_rejected_before_transfer_and_retry_at_limit(self):
+        self.configure()
+        (self.host / "sample").write_text("sample")
+        with self.server() as port:
+            self.sync(port)
+            (self.host / "sample").unlink()
+            self.sync(port)
+        indexes = [self.base / (side + "-state/group-index.json") for side in ("host", "guest")]
+        for path, prefix in zip(indexes, ("a", "b")):
+            deleted = json.loads(path.read_bytes())["sample"]
+            self.assertIsNone(deleted["hash"])
+            path.write_text(json.dumps({f"{prefix}{i}": deleted for i in range(50000)}))
+        (self.host / "new").write_text("pending")
+        with self.server() as port:
+            failure = self.sync(port, status=1)
+            self.assertIn("100001 history paths", failure.stderr)
+            self.assertFalse((self.guest / "new").exists())
+            self.assertEqual([len(json.loads(p.read_bytes())) for p in indexes], [50001, 50000])
+        # Make one synthetic tombstone common to both peers to reach exactly 100,000.
+        data = json.loads(indexes[1].read_bytes())
+        data["a0"] = data.pop("b0")
+        indexes[1].write_text(json.dumps(data))
+        with self.server() as port:
+            self.sync(port)
+            self.sync(port)
+        self.assertEqual((self.guest / "new").read_text(), "pending")
+        self.assertEqual([len(json.loads(p.read_bytes())) for p in indexes], [100000, 100000])
+
+    @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale enrollment test")
+    def test_new_guest_respects_creator_history_capacity(self):
+        self.configure()
+        (self.host / "sample").write_text("sample")
+        with self.server() as port:
+            self.sync(port)
+            (self.host / "sample").unlink()
+            self.sync(port)
+        index = self.base / "host-state/group-index.json"
+        deleted = json.loads(index.read_bytes())["sample"]
+        index.write_text(json.dumps({f"old{i}": deleted for i in range(100000)}))
+        self.add_guest("tablet")
+        tablet = self.base / "tablet"
+        (tablet / "new").write_text("pending")
+        with self.server() as port:
+            failure = self.sync(port, side="tablet", status=1)
+            self.assertIn("100001 history paths", failure.stderr)
+            self.assertFalse((self.host / "new").exists())
+            self.assertEqual(len(json.loads(index.read_bytes())), 100000)
+
+    def test_manifest_batches_cover_newlines_and_multiple_records(self):
+        self.configure()
+        for folder in (self.host, self.guest):
+            for i in range(900):
+                (folder / f"line\n{i}").write_text("same")
+        with self.server() as port:
+            self.sync(port)
+            result = self.cli("guest", "run", "--stats", "--once",
+                              "--connect", f"127.0.0.1:{port}")
+            stats = json.loads(next(line[6:] for line in result.stderr.splitlines()
+                                    if line.startswith("stats ")))
+            self.assertEqual(stats["scanned_bytes"], 3600)
+            self.assertGreater(stats["manifest_records"], 1)
+            self.assertLess(stats["manifest_records"], 10)
+            (self.guest / "line\n899").write_text("changed")
+            self.sync(port)
+            self.assertEqual((self.host / "line\n899").read_text(), "changed")
 
     def test_bidirectional_edits_deletes_empty_and_restart(self):
         self.configure()
@@ -99,41 +187,42 @@ class SyncTests(unittest.TestCase):
         self.assertFalse((self.guest / "empty").exists())
         self.assertEqual((self.host / "nested/telemetry.bin").read_bytes(), b"offline edit")
 
-    def test_push_both_roles_collision_and_no_echo(self):
-        self.configure(["export/**"], ["photos/**"])
-        for folder, path in [(self.host, "export"), (self.guest, "photos")]:
-            (folder / path).mkdir()
-            (folder / path / "one").write_text(path)
-        with self.server() as port:
-            self.sync(port)
-            self.sync(port)
-            for src, dst, path in [(self.host, self.guest, "export"), (self.guest, self.host, "photos")]:
-                self.assertFalse((src / path / "one").exists())
-                self.assertEqual((dst / path / "one").read_text(), path)
-            (self.guest / "photos/one").write_text("new photo")
-            self.sync(port, status=2)
-        self.assertEqual((self.guest / "photos/one").read_text(), "new photo")
-        self.assertEqual((self.host / "photos/one").read_text(), "photos")
-
-    def test_rule_changes_and_overlapping_outboxes(self):
+    def test_legacy_settings_are_ignored_and_former_delivery_paths_sync_both_ways(self):
         self.configure()
-        (self.guest / "clip").write_text("movie")
+        for side in ("host", "guest"):
+            config = self.base / f"{side}-state/config.json"
+            profile = json.loads(config.read_bytes())
+            self.assertNotIn("push", profile)
+            profile["push"] = ["Outbox/**"] if side == "host" else []
+            profile["creator_push"] = ["Outbox/**"]
+            config.write_text(json.dumps(profile))
+        (self.host / "Outbox").mkdir()
+        source = self.host / "Outbox/note"
+        copy = self.guest / "Outbox/note"
+        source.write_text("first")
         with self.server() as port:
             self.sync(port)
-        self.cli("guest", "rules", "--add", "clip")
-        self.cli("host", "rules", "--add", "clip")
-        self.assertIn("clip", self.cli("guest", "rules").stdout)
-        with self.server() as port:
-            self.sync(port, status=2)
-            self.assertTrue((self.host / "clip").exists())
-            self.assertTrue((self.guest / "clip").exists())
-        self.cli("host", "rules", "--remove", "clip")
-        with self.server() as port:
+            self.assertEqual(source.read_text(), "first")
+            self.assertEqual(copy.read_text(), "first")
+            copy.write_text("edited")
             self.sync(port)
-            self.assertFalse((self.guest / "clip").exists())
-            self.cli("guest", "rules", "--remove", "clip")
+            self.assertEqual(source.read_text(), "edited")
+            self.assertEqual(copy.read_text(), "edited")
+            copy.unlink()
             self.sync(port)
-            self.assertEqual((self.guest / "clip").read_text(), "movie")
+            self.assertFalse(source.exists())
+        for side in ("host", "guest"):
+            state = self.base / f"{side}-state"
+            config = json.loads((state / "config.json").read_bytes())
+            self.assertNotIn("push", config)
+            self.assertNotIn("creator_push", config)
+            self.assertFalse(list(state.glob("deliveries.*")))
+
+    def test_no_one_way_commands(self):
+        self.cli("host", "rules", status=2)
+        for command in ("invite", "join"):
+            self.cli("host", command, self.host, "--push", "files/**", status=2)
+        self.assertFalse(self.host.exists())
 
     def test_separate_edits_and_manual_resolution(self):
         self.configure()
@@ -248,7 +337,7 @@ class SyncTests(unittest.TestCase):
         self.fail(f"{folder.name} did not receive {list(expected)}")
 
     def test_running_devices_elect_a_host_and_rejoin_the_creator(self):
-        self.configure(host_rules=["outbox"], guest_rules=["upload"])
+        self.configure()
         for name in ("notes", "obsolete", "conflict"):
             (self.host / name).write_text("original")
         with self.server() as port:
@@ -267,8 +356,7 @@ class SyncTests(unittest.TestCase):
                 for folder in (self.guest, tablet):
                     self.wait_for_files(folder, {"online": "creator online"})
 
-            (self.guest / "upload").write_text("for creator")
-            (self.guest / "outbox").write_text("previous delivery")
+            (self.guest / "upload").write_text("from phone")
             (self.guest / "notes").write_text("edited while offline")
             (self.guest / "conflict").write_text("phone")
             (tablet / "conflict").write_text("tablet")
@@ -279,13 +367,12 @@ class SyncTests(unittest.TestCase):
             self.assertFalse((self.guest / "obsolete").exists())
             self.assertEqual((self.guest / "conflict").read_text(), "phone")
             self.assertEqual((tablet / "conflict").read_text(), "tablet")
-            self.assertEqual((self.guest / "upload").read_text(), "for creator")
-            self.assertFalse((tablet / "upload").exists())
-            self.assertFalse((tablet / "outbox").exists())
+            self.assertEqual((self.guest / "upload").read_text(), "from phone")
+            self.wait_for_files(tablet, {"upload": "from phone"})
 
             with self.server():
                 self.wait_for_files(self.host, {"notes": "edited while offline", "new": "from tablet",
-                                                "upload": "for creator"})
+                                                "upload": "from phone"})
                 self.assertFalse((self.host / "obsolete").exists())
                 (self.host / "returned").write_text("creator back")
                 for folder in (self.guest, tablet):
@@ -343,41 +430,6 @@ class SyncTests(unittest.TestCase):
                 self.sync(port, side=profile, status=1)
                 self.assertFalse((self.base / profile / "private").exists())
 
-    def test_host_push_waits_for_every_paired_guest(self):
-        self.configure(host_rules=["out"], guest_rules=["upload"])
-        with self.server() as port:
-            self.sync(port)
-        self.add_guest("tablet")
-        tablet = self.base / "tablet"
-        with self.server() as port:
-            self.sync(port, side="tablet")
-            (self.host / "out").write_text("one")
-            (self.guest / "upload").write_text("from phone")
-            self.sync(port)
-            self.assertEqual((self.host / "out").read_text(), "one")
-            self.assertFalse((self.guest / "upload").exists())
-            (self.guest / "out").unlink()  # The receiver has consumed this delivery.
-        with self.server() as port:
-            self.sync(port)
-            self.assertFalse((self.guest / "out").exists())
-            self.assertTrue((self.host / "out").exists())
-            (tablet / "out").write_text("collision")
-            self.sync(port, side="tablet", status=2)
-            self.assertEqual((self.host / "out").read_text(), "one")
-            self.assertEqual((tablet / "out").read_text(), "collision")
-            self.assertEqual((tablet / "upload").read_text(), "from phone")
-            (tablet / "out").unlink()
-            self.sync(port, side="tablet")
-            self.assertFalse((self.host / "out").exists())
-            self.assertEqual((tablet / "out").read_text(), "one")
-            (self.host / "out").write_text("one")  # New delivery of identical bytes.
-            self.sync(port, side="tablet")
-            self.assertTrue((self.host / "out").exists())
-            self.sync(port)
-            self.assertEqual((self.guest / "out").read_text(), "one")
-            self.assertFalse((self.guest / "upload").exists())
-            self.assertFalse((self.host / "out").exists())
-
     def test_discovery_and_periodic_changes(self):
         self.configure()
         with self.server():
@@ -430,8 +482,48 @@ class SyncTests(unittest.TestCase):
             self.assertFalse(errors, errors)
         return trace
 
+    def test_interrupted_two_way_receipt_replays_history_after_restart(self):
+        self.configure()
+        with self.server() as port:
+            self.sync(port)
+            (self.guest / "entry").write_text("delivered")
+            # Leave a second transfer pending so the receiver cannot checkpoint
+            # the first row before the proxy drops its receipt.
+            (self.guest / "later").write_text("pending")
+            journal = self.base / "host-state/group-index.log"
+            self.intercept(port, lambda to_host, _: not to_host and journal.is_file())
+            self.assertTrue(journal.is_file())
+            self.assertFalse((self.host / "later").exists())
+            self.assertEqual((self.host / "entry").read_text(), "delivered")
+        (self.host / "entry").write_text("edited after restart")
+        with self.server() as port:
+            self.sync(port)
+        self.assertEqual((self.guest / "entry").read_text(), "edited after restart")
+        self.assertEqual((self.host / "later").read_text(), "pending")
+        self.assertFalse(journal.exists())
+
+    def test_lost_enrollment_acknowledgment_rejoins_with_group_history(self):
+        self.configure()
+        (self.host / "entry").write_text("before enrollment")
+        dropped = False
+
+        def lose_ack(to_host, _):
+            nonlocal dropped
+            if to_host and "membership" in json.loads((self.base / "guest-state/config.json").read_bytes()):
+                dropped = True
+                return True
+            return False
+
+        with self.server() as port:
+            self.intercept(port, lose_ack, status=0)
+        self.assertTrue(dropped)
+        (self.guest / "entry").unlink()
+        with self.server() as port:
+            self.sync(port)
+        self.assertFalse((self.host / "entry").exists())
+
     def test_lost_receipt_retains_source_and_retries(self):
-        code = self.configure(guest_rules=["drop/**"])
+        code = self.configure()
         name = "conference-notes-private.txt"
         message = b"CONFIDENTIAL MEETING CONTENT"
         (self.guest / "drop").mkdir()
@@ -441,16 +533,16 @@ class SyncTests(unittest.TestCase):
         with self.server() as port:
             trace = self.intercept(port, lambda to_host, _: not to_host and dst.exists())
             self.assertEqual(src.read_bytes(), dst.read_bytes())
-            for clear in (name.encode(), message, code.strip().encode(), b"drop/**"):
+            for clear in (name.encode(), message, code.strip().encode()):
                 self.assertNotIn(clear, trace)
             self.sync(port)
-            self.assertFalse(src.exists())
+            self.assertEqual(src.read_bytes(), dst.read_bytes())
             self.sync(port)
-            self.assertFalse(src.exists())
+            self.assertEqual(src.read_bytes(), dst.read_bytes())
             self.assertEqual(dst.read_bytes(), message * 12000)
 
     def test_source_edited_before_receipt_is_kept(self):
-        self.configure(guest_rules=["photo.jpg"])
+        self.configure()
         src = self.guest / "photo.jpg"
         dst = self.host / "photo.jpg"
         src.write_bytes(b"first version")
@@ -463,10 +555,11 @@ class SyncTests(unittest.TestCase):
             return False
 
         with self.server() as port:
-            self.intercept(port, edit_before_receipt)
+            self.intercept(port, edit_before_receipt, status=0)
             self.assertEqual(src.read_bytes(), b"new version")
             self.assertEqual(dst.read_bytes(), b"first version")
-            self.sync(port, status=2)
+            self.sync(port)
+            self.assertEqual(dst.read_bytes(), b"new version")
 
     def test_interrupted_incoming_file_keeps_previous_content(self):
         self.configure()

@@ -39,6 +39,6 @@ Depends: libc6 (>= $glibc_min), libgtk-4-1 (>= 4.14)
 Section: utils
 Priority: optional
 Description: Encrypted local network folder sync
- Pair devices, share folders, and manage one-way push rules with a native desktop UI.
+ Pair devices and sync folders in both directions with a native desktop UI.
 CONTROL
 dpkg-deb --root-owner-group --build "$deb" "$out/LANSync-Linux-amd64.deb"
