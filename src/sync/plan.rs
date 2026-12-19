@@ -54,7 +54,7 @@ pub(super) enum Action {
     Merge(Clock),
     Send,
     Receive,
-    Conflict(&'static str),
+    Resolve,
 }
 
 pub(super) fn decide(local: &Entry, remote: &Entry) -> Action {
@@ -68,7 +68,7 @@ pub(super) fn decide(local: &Entry, remote: &Entry) -> Action {
     match (joined == local.clock, joined == remote.clock) {
         (true, false) => Action::Send,
         (false, true) => Action::Receive,
-        _ => Action::Conflict("both devices changed this path independently"),
+        _ => Action::Resolve,
     }
 }
 
@@ -211,7 +211,7 @@ mod tests {
                 assert_eq!(decide(newer, older), Action::Send);
                 assert_eq!(decide(older, newer), Action::Receive);
             }
-            assert!(matches!(decide(&edit, &deleted), Action::Conflict(_)));
+            assert!(matches!(decide(&edit, &deleted), Action::Resolve));
             assert_eq!(
                 decide(&deleted, &absent),
                 Action::Merge(deleted.clock.clone())

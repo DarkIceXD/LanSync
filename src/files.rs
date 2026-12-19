@@ -325,6 +325,23 @@ impl Tree {
         let (dir, name) = self.parent(path, false)?;
         Ok(regular(&dir, name)?)
     }
+    // Unlike the manifest, this also sees empty directories and dangling links.
+    pub fn vacant(&self, path: &str) -> Result<bool> {
+        let (dir, name) = self.parent(path, false)?;
+        match at::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(false),
+            Err(Errno::NOENT) => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn verify(&self, path: &str, hash: &str) -> Result<()> {
+        ensure!(
+            hash_file(&self.read(path)?)? == hash,
+            "file {path:?} changed during sync"
+        );
+        Ok(())
+    }
     pub fn absent(&self, path: &str) -> Result<bool> {
         match self.read(path) {
             Ok(_) => Ok(false),
@@ -435,7 +452,14 @@ pub struct Incoming {
     pub file: File,
 }
 impl Incoming {
-    pub fn commit(self, previous: Option<&str>) -> Result<()> {
+    pub fn commit(self, previous: Option<&str>, preserve_as: Option<&str>) -> Result<()> {
+        if let Some(name) = preserve_as {
+            check_path(name)?;
+            ensure!(
+                !name.contains('/') && previous.is_some(),
+                "invalid conflict sibling"
+            );
+        }
         self.file.sync_all()?;
         let saved = previous
             .map(|h| claim(&self.parent, &self.work, &self.name, h))
@@ -449,7 +473,16 @@ impl Incoming {
         self.parent.sync_all()?;
         self.work.sync_all()?;
         if let Some(saved) = saved {
-            remove(&saved, &self.name)?;
+            if let Some(name) = preserve_as {
+                // Keep the exact file verified by claim. A crash or a late
+                // collision leaves it in saved/ for normal scan recovery.
+                move_new(&saved, &self.name, &self.parent, name)
+                    .context("preserving the local conflict copy")?;
+                self.parent.sync_all()?;
+                saved.sync_all()?;
+            } else {
+                remove(&saved, &self.name)?;
+            }
         }
         Ok(())
     }

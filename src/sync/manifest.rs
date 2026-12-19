@@ -1,4 +1,4 @@
-//! Protocol v3 groups newline-delimited JSON entries in bounded encrypted records.
+//! Protocol v4 groups newline-delimited JSON entries in bounded encrypted records.
 // An empty record ends the manifest. Each entry must fit entirely inside a record.
 use crate::{
     files::check_path,

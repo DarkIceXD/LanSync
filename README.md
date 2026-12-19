@@ -49,7 +49,7 @@ LANSync syncs regular files with UTF-8 paths, including hidden files. It skips e
 
 ## What if two devices edit the same file offline?
 
-**Neither device wins automatically.** LANSync compares the two versions’ histories. File timestamps don’t break ties.
+**LANSync keeps both edits.** If your laptop and phone independently change `notes.txt`, both devices get `notes.txt` and a file like `notes (conflict-a1b2c3d4e5f6).txt`. Both files sync to other peers.
 
 ```mermaid
 flowchart TD
@@ -57,12 +57,14 @@ flowchart TD
     A -->|Yes| B["Combine histories without copying data"]
     A -->|No| C{"Does one version build on the other?"}
     C -->|Yes| D["Apply the newer edit or deletion"]
-    C -->|No| E["Flag a conflict and keep each side as it is"]
+    C -->|No| E{"Was one version deleted?"}
+    E -->|Yes| F["Restore the edited file on both devices"]
+    E -->|No| G["Keep one edit under the original name and rename the other"]
 ```
 
-Independent edits that produce different files conflict, even on different lines. An edit and a deletion also conflict. Each device keeps its local state while other files continue syncing.
+The edit with the smaller SHA-256 hash keeps the original name. The other file gets the first 12 characters of its own hash in its name. This gives peers a consistent result regardless of timestamps or connection order.
 
-**To resolve it**, save any extra versions under new names. Make the original file identical on all affected devices, or delete it everywhere. Sync again.
+LANSync keeps whole files, even if you edited different lines. To combine them, merge the changes into the original and delete the extra copy on one device. The next sync shares that cleanup.
 
 ## Reference
 
@@ -81,7 +83,7 @@ The app and CLI share a profile.
 Discovery uses UDP 43173. Sync uses TCP 43174 by default. If discovery fails, enter the creator's address under **Connection** on the joining device, or run `lansync run --connect 192.168.1.20:43174`. After the first sync, any reachable group member works.
 
 - `--interval 60` runs a round every minute.
-- `--once` runs one round. Exit codes are 0 for success, 1 for errors and 2 for conflicts.
+- `--once` runs one round. Exit codes are 0 for success (including automatic resolutions), 1 for errors and 2 for unresolved conflicts.
 - `--events=jsonl` writes events to stdout. `--stats` writes timing and transfer statistics to stderr.
 
 </details>
@@ -91,7 +93,9 @@ Discovery uses UDP 43173. Sync uses TCP 43174 by default. If discovery fails, en
 
 Keep the Linux profile outside the synced folder. Keys and history live in `$XDG_STATE_HOME/lansync` or `~/.local/state/lansync`. Leave `.lansync-work` directories in place for recovery.
 
-Each history index supports 100,000 paths, including deletion records. Peers check this limit before transferring files.
+LANSync tries numbered names if a conflict copy would overwrite another file. If it can't find a safe name, it leaves both originals in place and reports an unresolved conflict. Rename one version manually and sync again.
+
+Each history index supports 100,000 paths, including deletion records and conflict copies. Peers check this limit before transferring files.
 
 </details>
 

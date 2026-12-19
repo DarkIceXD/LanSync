@@ -34,7 +34,7 @@ fn read_record(socket: &mut TcpStream, buffer: &mut [u8]) -> Result<usize> {
     Ok(size)
 }
 
-const GROUP: &[u8] = b"lansync/group/3";
+const GROUP: &[u8] = b"lansync/group/4";
 
 fn handshake(
     config: &Config,
@@ -107,7 +107,7 @@ impl Channel {
             );
             let mut matched = None;
             for (slot, pair) in config.pairings().enumerate() {
-                let mut candidate = handshake(config, &pair.secret, side, b"lansync/protocol/3")?;
+                let mut candidate = handshake(config, &pair.secret, side, b"lansync/protocol/4")?;
                 if let Ok(n) = candidate.read_message(record, &mut payload) {
                     ensure!(n == 0, "unexpected handshake payload");
                     matched = Some((Some(slot), pair.peer, candidate));
@@ -119,7 +119,7 @@ impl Channel {
             (
                 Some(0),
                 config.primary.peer,
-                handshake(config, &config.primary.secret, side, b"lansync/protocol/3")?,
+                handshake(config, &config.primary.secret, side, b"lansync/protocol/4")?,
             )
         };
         while !hs.is_handshake_finished() {

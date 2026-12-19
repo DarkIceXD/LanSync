@@ -52,6 +52,10 @@ pub enum Event {
         path: String,
         reason: String,
     },
+    ConflictResolved {
+        path: String,
+        copy: Option<String>,
+    },
     Received {
         path: String,
     },
@@ -67,10 +71,24 @@ impl std::fmt::Display for Event {
         match self {
             Self::Listening { port } => write!(f, "Listening on TCP port {port}."),
             Self::PeerPinned { device } => write!(f, "Paired with device {device}."),
-            Self::RoundCompleted { conflicts } => write!(f, "Sync complete. Conflicts {conflicts}"),
+            Self::RoundCompleted { conflicts: 0 } => write!(f, "Sync complete."),
+            Self::RoundCompleted { conflicts } => {
+                write!(f, "Sync complete. {conflicts} unresolved conflict(s).")
+            }
             Self::RetryScheduled { address, reason } => write!(f, "Will retry {address}: {reason}"),
             Self::SessionEnded { reason } => write!(f, "Session ended: {reason}"),
             Self::Conflict { path, reason } => write!(f, "Conflict at {path:?}: {reason}."),
+            Self::ConflictResolved {
+                path,
+                copy: Some(copy),
+            } => write!(
+                f,
+                "Kept both versions of {path:?}. Saved the other edit as {copy:?}."
+            ),
+            Self::ConflictResolved { path, copy: None } => write!(
+                f,
+                "Restored {path:?} because it was edited on one device and deleted on another."
+            ),
             Self::Received { path } => write!(f, "Received {path:?}."),
             Self::Removed { path } => write!(f, "Removed {path:?}."),
             Self::Unknown => Ok(()),

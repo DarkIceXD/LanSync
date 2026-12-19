@@ -1,4 +1,5 @@
 //! One authenticated, ordered sync round. Only the executor applies peer file changes.
+mod conflict;
 mod enroll;
 mod execute;
 mod manifest;
@@ -132,18 +133,29 @@ pub fn sync(
         }),
         _ => None,
     };
-    let size = plan::projected_size(
-        &snapshot.index,
-        &remote,
-        enrollment.as_ref().map(|creator| &creator.group),
-    );
-    ch.write_json(&size)?;
-    check_capacity(size, ch.read_json()?, MAX_PATHS)?;
-
     let missing = Entry {
         clock: Clock::empty(source),
         hash: None,
     };
+    let copies = conflict::reserve(&snapshot.index, &remote, &missing, |path| {
+        let free = snapshot.index.contains_key(path)
+            || (enrollment
+                .as_ref()
+                .is_none_or(|creator| !creator.group.contains_key(path))
+                && tree.vacant(path)?);
+        ch.write_json(&free)?;
+        let peer_free = ch.read_json::<bool>()?;
+        Ok(free && peer_free)
+    })?;
+    let size = copies.additional
+        + plan::projected_size(
+            &snapshot.index,
+            &remote,
+            enrollment.as_ref().map(|creator| &creator.group),
+        );
+    ch.write_json(&size)?;
+    check_capacity(size, ch.read_json()?, MAX_PATHS)?;
+
     let executor = execute::Executor {
         ch,
         tree,
@@ -151,7 +163,7 @@ pub fn sync(
         reporter,
     };
     let ready = Instant::now();
-    let (conflicts, index) = executor.execute(snapshot, &remote, &missing)?;
+    let (conflicts, index) = executor.execute(snapshot, &remote, &missing, copies)?;
     ch.write_json(&"complete")?;
     ensure!(
         ch.read_json::<String>()? == "complete",

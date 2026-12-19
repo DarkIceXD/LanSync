@@ -1,6 +1,7 @@
 """Sync between independent CLI processes. Set LANSYNC_BIN to the executable under test."""
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,17 @@ import time
 import unittest
 
 BIN = os.environ.get("LANSYNC_BIN", str(Path(__file__).resolve().parents[1] / "target/debug/lansync"))
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def kept_versions(name, *edits):
+    first, *others = sorted(edits, key=digest)
+    path = Path(name)
+    return {name: first, **{f"{path.stem} (conflict-{digest(edit)[:12]}){path.suffix}": edit
+                            for edit in others}}
 
 
 class SyncTests(unittest.TestCase):
@@ -99,9 +111,19 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(first[-1]["conflicts"], 0)
             (self.host / "notes").write_text("second")
             (self.guest / "notes").write_text("third")
-            conflict = events(2)
-            self.assertEqual([row["event"] for row in conflict], ["conflict", "round_completed"])
-            self.assertEqual(conflict[-1]["conflicts"], 1)
+            conflict = events(0)
+            self.assertEqual([row["event"] for row in conflict],
+                             ["received", "conflict_resolved", "round_completed"])
+            self.assertEqual(conflict[1]["path"], "notes")
+            self.assertEqual(set(kept_versions("notes", "second", "third")),
+                             {"notes", conflict[1]["copy"]})
+            self.assertEqual(conflict[-1]["conflicts"], 0)
+            (self.host / "notes").unlink()
+            (self.guest / "notes").write_text("another edit")
+            restored = events(0)
+            self.assertEqual(restored[0]["event"], "conflict_resolved")
+            self.assertIsNone(restored[0]["copy"])
+            self.assertEqual((self.host / "notes").read_text(), "another edit")
 
     @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale history test")
     def test_disjoint_tombstones_rejected_before_transfer_and_retry_at_limit(self):
@@ -131,6 +153,12 @@ class SyncTests(unittest.TestCase):
             self.sync(port)
         self.assertEqual((self.guest / "new").read_text(), "pending")
         self.assertEqual([len(json.loads(p.read_bytes())) for p in indexes], [100000, 100000])
+        (self.host / "new").write_text("edit one")
+        (self.guest / "new").write_text("edit two")
+        with self.server() as port:
+            self.assertIn("100001 history paths", self.sync(port, status=1).stderr)
+        self.assert_versions([self.host], "new", "edit one")
+        self.assert_versions([self.guest], "new", "edit two")
 
     @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale enrollment test")
     def test_new_guest_respects_creator_history_capacity(self):
@@ -224,23 +252,133 @@ class SyncTests(unittest.TestCase):
             self.cli("host", command, self.host, "--push", "files/**", status=2)
         self.assertFalse(self.host.exists())
 
-    def test_separate_edits_and_manual_resolution(self):
+    def assert_versions(self, folders, name, *edits):
+        expected = kept_versions(name, *edits)
+        for folder in folders:
+            actual = {file.name: file.read_text() for file in folder.iterdir()
+                      if file.name == name or file.name.startswith(Path(name).stem + " (conflict-")}
+            self.assertEqual(actual, expected)
+
+    def test_separate_edits_keep_both_and_allow_normal_cleanup(self):
         self.configure()
-        (self.guest / "notes").write_text("common")
+        (self.guest / "notes.txt").write_text("common")
         with self.server() as port:
             self.sync(port)
-            (self.guest / "notes").write_text("phone")
-            (self.host / "notes").write_text("laptop")
+            (self.guest / "notes.txt").write_text("phone")
+            (self.host / "notes.txt").write_text("laptop")
             (self.host / "other").write_text("still syncs")
-            self.sync(port, status=2)
-            self.assertEqual((self.guest / "notes").read_text(), "phone")
-            self.assertEqual((self.host / "notes").read_text(), "laptop")
+            result = self.sync(port)
+            self.assertIn("Kept both versions", result.stderr)
+            self.assert_versions([self.host, self.guest], "notes.txt", "phone", "laptop")
             self.assertEqual((self.guest / "other").read_text(), "still syncs")
-            (self.guest / "notes").write_text("laptop")
+        with self.server() as port:
             self.sync(port)
-            (self.guest / "notes").write_text("resolved")
+            self.assert_versions([self.host, self.guest], "notes.txt", "phone", "laptop")
+            next(self.guest.glob("* (conflict-*.txt")).unlink()
+            (self.guest / "notes.txt").write_text("resolved")
             self.sync(port)
-        self.assertEqual((self.host / "notes").read_text(), "resolved")
+        self.assert_versions([self.host, self.guest], "notes.txt", "resolved")
+
+    def test_pairing_conflict_skips_occupied_names_and_symlinks(self):
+        self.configure()
+        versions = kept_versions("猫.txt", "one", "two")
+        original, copy = versions
+        blocked = copy.replace(").txt", "-2).txt")
+        link = copy.replace(").txt", "-3).txt")
+        chosen = copy.replace(").txt", "-4).txt")
+        host, guest = (folder / "nested" for folder in (self.host, self.guest))
+        for folder, edit in [(host, "two"), (guest, "one")]:
+            folder.mkdir()
+            (folder / original).write_text(edit)
+        (host / copy).write_text("unrelated")
+        (guest / blocked).mkdir()
+        (host / link).symlink_to(self.base / "outside")
+        with self.server() as port:
+            self.sync(port)
+            self.sync(port)
+        for folder in host, guest:
+            self.assertEqual((folder / original).read_text(), versions[original])
+            self.assertEqual((folder / chosen).read_text(), versions[copy])
+            self.assertEqual((folder / copy).read_text(), "unrelated")
+        self.assertTrue((guest / blocked).is_dir())
+        self.assertTrue((host / link).is_symlink())
+        self.assertFalse((self.base / "outside").exists())
+
+    def test_conflict_retry_reuses_copy_after_dropped_receipt(self):
+        self.configure()
+        first, second = sorted(["one", "two"], key=digest)
+        with self.server() as port:
+            self.sync(port)
+            (self.host / "entry").write_text(first)
+            (self.guest / "entry").write_text(second)
+            self.intercept(port, lambda to_host, _: not to_host and any(self.host.glob("*conflict*")))
+            self.assert_versions([self.host], "entry", first, second)
+            self.assert_versions([self.guest], "entry", second)
+        with self.server() as port:
+            self.sync(port)
+            self.sync(port)
+        self.assert_versions([self.host, self.guest], "entry", first, second)
+
+    def test_edit_during_conflict_transfer_survives_retry(self):
+        self.configure()
+        first, second = sorted(["one", "two"], key=digest)
+        with self.server() as port:
+            self.sync(port)
+            (self.host / "entry").write_text(first)
+            (self.guest / "entry").write_text(second)
+
+            def edit_after_copy(to_host, _):
+                if not to_host and any(self.host.glob("*conflict*")):
+                    (self.guest / "entry").write_text("newer edit")
+                return False
+
+            self.intercept(port, edit_after_copy)
+            self.assert_versions([self.guest], "entry", "newer edit")
+            self.assert_versions([self.host], "entry", first, second)
+            self.sync(port)
+            for folder in self.host, self.guest:
+                self.assertCountEqual([p.read_text() for p in folder.glob("entry*")],
+                                      [first, second, "newer edit"])
+
+    def test_exhausted_names_leave_originals_and_sync_other_files(self):
+        self.configure()
+        with self.server() as port:
+            self.sync(port)
+            (self.host / "entry").write_text("one")
+            (self.guest / "entry").write_text("two")
+            (self.guest / "other").write_text("still syncs")
+            _, copy = kept_versions("entry", "one", "two")
+            for attempt in range(1, 101):
+                name = copy if attempt == 1 else copy.replace(")", f"-{attempt})")
+                (self.host / name).mkdir()
+            self.assertIn("no safe name", self.sync(port, status=2).stderr)
+            self.assertEqual((self.host / "entry").read_text(), "one")
+            self.assertEqual((self.guest / "entry").read_text(), "two")
+            self.assertEqual((self.host / "other").read_text(), "still syncs")
+            (self.host / copy).rmdir()
+            self.sync(port)
+            self.assertEqual((self.host / copy).read_text(), (self.guest / copy).read_text())
+
+    def test_three_independent_edits_converge(self):
+        self.configure()
+        (self.host / "notes").write_text("base")
+        with self.server() as port:
+            self.sync(port)
+        self.add_guest("tablet")
+        with self.server() as port:
+            self.sync(port, side="tablet")
+        folders = [self.host, self.guest, self.base / "tablet"]
+        edits = ["desktop", "phone", "tablet"]
+        for folder, edit in zip(folders, edits):
+            (folder / "notes").write_text(edit)
+        with self.server("guest") as port:
+            self.sync(port, side="tablet")
+        with self.server() as port:
+            self.sync(port)
+            self.sync(port, side="tablet")
+        with self.server("tablet") as port:
+            self.sync(port)
+        self.assert_versions(folders, "notes", *edits)
 
     def test_wrong_code_and_reuse_after_pinning(self):
         code = self.configure()
@@ -314,13 +452,12 @@ class SyncTests(unittest.TestCase):
         (self.guest / "notes").write_text("phone edit")
         with self.server() as port:
             self.sync(port, side="tablet")
-            self.sync(port, status=2)
-            self.assertEqual((self.guest / "notes").read_text(), "phone edit")
-            self.assertEqual((self.host / "notes").read_text(), "tablet edit")
+            self.sync(port)
+            self.assert_versions([self.host, self.guest], "notes", "phone edit", "tablet edit")
+            self.sync(port, side="tablet")
+            self.assert_versions([tablet], "notes", "phone edit", "tablet edit")
             self.assertEqual((self.guest / "other").read_text(), "relayed")
             self.assertFalse((self.guest / "old").exists())
-            (self.guest / "notes").write_text("tablet edit")
-            self.sync(port)
             (self.guest / "notes").write_text("resolved")
             self.sync(port)
         with self.server() as port:
@@ -365,8 +502,8 @@ class SyncTests(unittest.TestCase):
             self.wait_for_files(tablet, {"notes": "edited while offline"})
             self.wait_for_files(self.guest, {"new": "from tablet"})
             self.assertFalse((self.guest / "obsolete").exists())
-            self.assertEqual((self.guest / "conflict").read_text(), "phone")
-            self.assertEqual((tablet / "conflict").read_text(), "tablet")
+            for folder in (self.guest, tablet):
+                self.wait_for_files(folder, kept_versions("conflict", "phone", "tablet"))
             self.assertEqual((self.guest / "upload").read_text(), "from phone")
             self.wait_for_files(tablet, {"upload": "from phone"})
 
@@ -397,8 +534,10 @@ class SyncTests(unittest.TestCase):
         self.assertFalse((self.guest / "notes").exists())
         (self.host / "notes").write_text("independent creator edit")
         with self.server() as port:
-            self.sync(port, status=2)
-        self.assertFalse((self.guest / "notes").exists())
+            self.sync(port)
+            self.sync(port, side="tablet")
+        for folder in (self.guest, tablet):
+            self.assert_versions([folder], "notes", "independent creator edit")
         self.assertEqual((self.host / "notes").read_text(), "independent creator edit")
 
     def test_new_guest_carries_deletions_to_a_previously_offline_guest(self):

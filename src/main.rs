@@ -65,7 +65,7 @@ enum Command {
         /// Seconds between scans on the joining device.
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=86400))]
         interval: u64,
-        /// Exit after one sync round. Conflicts return exit status 2.
+        /// Exit after one sync round. Unresolved conflicts return exit status 2.
         #[arg(long)]
         once: bool,
         /// Print a completion event after each successful scan.
