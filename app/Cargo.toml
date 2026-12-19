@@ -2,8 +2,13 @@
 name = "lansync-gui"
 version = "0.6.0"
 edition = "2024"
-rust-version = "1.97"
 publish = false
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = true
+codegen-units = 1
 
 [lib]
 name = "lansync_ui"
@@ -40,6 +45,3 @@ nsh-platform-linux = { version = "=0.10.0", default-features = false, optional =
 [dev-dependencies]
 nsh-engine = { version = "=0.10.0", default-features = false }
 nsh-testing = { version = "=0.10.0", default-features = false }
-
-[profile.release]
-strip = true
