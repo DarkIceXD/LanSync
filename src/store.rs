@@ -65,7 +65,8 @@ impl Store {
     fn load<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
         let file = File::open(self.dir.join(name))
             .with_context(|| format!("opening {name} in {}", self.dir.display()))?;
-        Ok(serde_json::from_reader(BufReader::new(file))?)
+        serde_json::from_reader(BufReader::new(file))
+            .with_context(|| format!("{name} in {} is damaged", self.dir.display()))
     }
     pub fn peer_history(&self, slot: usize) -> History<'_> {
         let name = if slot == 0 {

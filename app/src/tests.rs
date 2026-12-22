@@ -118,7 +118,7 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     app.press("Enter pairing code").unwrap();
     app.type_text("id:entry", "wrong").unwrap();
     app.press("role:button[Join]").unwrap();
-    app.wait_for("text:lansync: expected the 26 letters and digits of the invitation")
+    app.wait_for("text:Expected the 26 letters and digits of the invitation")
         .unwrap();
     assert_eq!(app.screen().input_text("id:entry").unwrap(), Some("wrong"));
     app.clear("id:entry").unwrap();
@@ -128,8 +128,15 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     app.press("Connection").unwrap();
     app.type_text("id:entry", "999.1.1.1:1").unwrap();
     app.press("Save").unwrap();
-    app.wait_for("Enter an IPv4 address and port, or leave the field blank.")
+    app.wait_for("Enter an IPv4 address such as 192.168.1.20, or leave the field blank.")
         .unwrap();
+    app.clear("id:entry").unwrap();
+    app.type_text("id:entry", "127.0.0.1").unwrap();
+    app.press("Save").unwrap();
+    app.wait_for_gone("id:entry", Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(session.address().unwrap(), "127.0.0.1:43174");
+    app.press("Connection").unwrap();
     app.clear("id:entry").unwrap();
     app.type_text("id:entry", "127.0.0.1:1").unwrap();
     app.press("Save").unwrap();
@@ -141,6 +148,22 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     assert!(!app.screen().enabled("Connection").unwrap());
     app.press("Pause sync").unwrap();
     app.wait_for("Start sync").unwrap();
+    // A failed start explains itself without a trip to the activity log.
+    let guest = session.profile().unwrap().unwrap().folder;
+    std::fs::rename(guest.join(".lansync-work"), dir.path().join("marker")).unwrap();
+    app.press("Start sync").unwrap();
+    app.wait_for("Sync folder marker is missing; check the mount or folder path")
+        .unwrap();
+    assert!(app.screen().shows("Sync stopped"));
+    // Host errors can be dismissed without reloading the profile.
+    app.send_host_event(
+        "error",
+        serde_json::json!("No installed app can open this file."),
+    )
+    .unwrap();
+    app.wait_for("Dismiss").unwrap();
+    app.press("Dismiss").unwrap();
+    assert!(!app.screen().shows("No installed app can open this file."));
     app.press_window_close("main").unwrap();
     assert!(app.quit());
 }

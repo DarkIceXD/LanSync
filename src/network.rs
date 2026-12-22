@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use chacha20poly1305::{aead::KeyInit, XChaCha20Poly1305};
-use lansync_contract::{Event, ProfileRole};
+use lansync_contract::{Event, ProfileRole, DEFAULT_PORT};
 use std::{
     collections::BTreeMap,
     io,
@@ -52,8 +52,8 @@ fn round(
 }
 
 fn listen(port: Option<u16>, reporter: Reporter) -> Result<TcpListener> {
-    let listener =
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.unwrap_or(43174))).or_else(|e| {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.unwrap_or(DEFAULT_PORT)))
+        .or_else(|e| {
             // Discovery advertises the actual port when local profiles share a LAN address.
             if port.is_none() && e.kind() == io::ErrorKind::AddrInUse {
                 TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
@@ -158,17 +158,17 @@ pub fn run(
     let mut last_error = None;
     let mut next_round = start;
     loop {
-        if group.is_none() {
-            if let Some(member) = &config.membership {
-                let cipher =
-                    XChaCha20Poly1305::new(&key(&member.discovery_key, b"group beacons").into());
-                let mut payload = port.to_be_bytes().to_vec();
-                payload.extend(id);
-                if let Err(e) = advertise(vec![cipher.clone()], payload) {
-                    eprintln!("Discovery advertisement unavailable: {e:#}");
-                }
-                group = Some(cipher);
+        if group.is_none()
+            && let Some(member) = &config.membership
+        {
+            let cipher =
+                XChaCha20Poly1305::new(&key(&member.discovery_key, b"group beacons").into());
+            let mut payload = port.to_be_bytes().to_vec();
+            payload.extend(id);
+            if let Err(e) = advertise(vec![cipher.clone()], payload) {
+                eprintln!("Discovery advertisement unavailable: {e:#}");
             }
+            group = Some(cipher);
         }
         if let Some(socket) = &discovery {
             neighbors.refresh(socket, &invitation, group.as_ref(), id)?;

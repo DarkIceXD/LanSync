@@ -8,6 +8,7 @@ use rustix::fs::{self as at, AtFlags, Dir, FileType, FlockOperation, Mode, OFlag
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
@@ -15,9 +16,11 @@ use std::{
     os::fd::OwnedFd,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
+    time::{Duration, Instant},
 };
 
 const WORK: &str = ".lansync-work";
+const MARKER: &[u8] = b"lansync-dir-v1\n";
 
 pub fn check_path(path: &str) -> Result<()> {
     ensure!(
@@ -69,7 +72,7 @@ fn names(dir: &File) -> Result<Vec<String>> {
         if name != "." && name != ".." {
             names.push(
                 name.to_str()
-                    .context("a file name is not UTF-8")?
+                    .with_context(|| format!("the file name {name:?} is not UTF-8; rename it"))?
                     .to_owned(),
             );
         }
@@ -77,7 +80,9 @@ fn names(dir: &File) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn revision(file: &File) -> io::Result<(u64, u64, u64, i64, i64)> {
+type Revision = (u64, u64, u64, i64, i64);
+
+fn revision(file: &File) -> io::Result<Revision> {
     let m = file.metadata()?;
     Ok((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
 }
@@ -95,6 +100,28 @@ fn hash_file(mut file: &File) -> Result<String> {
     ensure!(revision(file)? == before, "file changed while hashing");
     Ok(HEXLOWER.encode(&hash.finalize()))
 }
+
+// A digest that outlives its scan, so idle rounds need not read every file.
+struct Observed {
+    revision: Revision,
+    since: Instant,
+    hashed: Instant,
+    hash: String,
+}
+
+impl Observed {
+    // Coarse timestamps and dirty mmap pages can hide an edit made just after a
+    // change, so only trust a digest taken once the metadata has settled.
+    const SETTLE: Duration = Duration::from_secs(60);
+    // Some filesystems report metadata loosely. Bound how long that can matter.
+    const MAX_AGE: Duration = Duration::from_secs(600);
+
+    fn trusted(&self, now: Instant) -> bool {
+        self.hashed.duration_since(self.since) >= Self::SETTLE
+            && now.duration_since(self.hashed) < Self::MAX_AGE
+    }
+}
+
 fn move_new(from: &File, old: &str, to: &File, new: &str) -> rustix::io::Result<()> {
     at::renameat_with(from, old, to, new, RenameFlags::NOREPLACE)
 }
@@ -135,6 +162,46 @@ fn recover(parent: &File, work: &File) -> Result<()> {
     Ok(())
 }
 
+fn marker(work: &File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    regular(work, "owner")?.take(64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+// Stopping between creating a work directory and syncing its marker leaves a
+// directory that never held data. Anything else in it means it is not ours.
+fn unfinished(work: &File) -> Result<bool> {
+    match names(work)?.as_slice() {
+        [] => Ok(true),
+        [name] if name == "owner" => {
+            let bytes = marker(work)?;
+            Ok(bytes.len() < MARKER.len() + 16
+                && (MARKER.starts_with(&bytes) || bytes.starts_with(MARKER)))
+        }
+        _ => Ok(false),
+    }
+}
+
+// A folder that only holds our bookkeeping looks empty but cannot be deleted by
+// file managers. Leave it truly empty; the next transfer registers it again.
+fn retire(parent: &File, work: &File) -> Result<()> {
+    if names(work)?.iter().any(|n| n != "owner" && n != "saved") {
+        return Ok(());
+    }
+    for (dir, name, flags) in [
+        (work, "saved", AtFlags::REMOVEDIR),
+        (work, "owner", AtFlags::empty()),
+        (parent, WORK, AtFlags::REMOVEDIR),
+    ] {
+        match at::unlinkat(dir, name, flags) {
+            Ok(()) | Err(Errno::NOENT) => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    parent.sync_all()?;
+    Ok(())
+}
+
 // Register work directories before storing anything in them. An unavailable
 // mount or an unrelated folder with the reserved name must never look empty.
 fn work_dir(
@@ -142,51 +209,43 @@ fn work_dir(
     expected: Option<[u8; 16]>,
     create: bool,
 ) -> Result<Option<(File, [u8; 16])>> {
-    let made = if create {
+    if create {
         match at::mkdirat(parent, WORK, Mode::RWXU) {
-            Ok(()) => true,
-            Err(Errno::EXIST) => false,
+            Ok(()) | Err(Errno::EXIST) => (),
             Err(e) => return Err(e.into()),
         }
-    } else {
-        false
-    };
+    }
     let work = match dir_at(parent, WORK, false) {
         Ok(dir) => dir,
         Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let magic = b"lansync-dir-v1\n";
-    let id = if made {
+    if unfinished(&work)? {
+        if !create {
+            return Ok(None);
+        }
         let id = expected.unwrap_or_else(random);
         let mut marker = File::from(at::openat(
             &work,
             "owner",
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
-        marker.write_all(magic)?;
-        marker.write_all(&id)?;
+        marker.write_all(&[MARKER, &id].concat())?;
         marker.sync_all()?;
         work.sync_all()?;
         parent.sync_all()?;
-        id
-    } else {
-        let mut bytes = Vec::new();
-        regular(&work, "owner")
-            .context("unrecognized .lansync-work directory")?
-            .take(64)
-            .read_to_end(&mut bytes)?;
-        let id: [u8; 16] = bytes
-            .strip_prefix(magic)
-            .context("invalid work directory marker")?
-            .try_into()?;
-        ensure!(
-            expected.is_none_or(|e| e == id),
-            "folder identity changed or another sync root is nested here"
-        );
-        id
-    };
+        return Ok(Some((work, id)));
+    }
+    let id: [u8; 16] = marker(&work)
+        .context("unrecognized .lansync-work directory")?
+        .strip_prefix(MARKER)
+        .context("invalid work directory marker")?
+        .try_into()?;
+    ensure!(
+        expected.is_none_or(|e| e == id),
+        "folder identity changed or another sync root is nested here"
+    );
     Ok(Some((work, id)))
 }
 
@@ -221,6 +280,7 @@ pub struct Tree {
     _lock: OwnedFd,
     id: [u8; 16],
     pub generation: Option<[u8; 16]>,
+    observed: RefCell<BTreeMap<String, Observed>>,
 }
 
 fn open_root(path: &Path) -> io::Result<File> {
@@ -306,6 +366,7 @@ impl Tree {
             _lock: lock,
             id,
             generation,
+            observed: RefCell::default(),
         })
     }
 
@@ -342,18 +403,55 @@ impl Tree {
         );
         Ok(())
     }
+    // A folder may take a deleted file's name, and a file a deleted folder's.
+    // Anything we would skip in a scan is not evidence of a deletion.
     pub fn absent(&self, path: &str) -> Result<bool> {
-        match self.read(path) {
-            Ok(_) => Ok(false),
-            Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(true)
+        check_path(path)?;
+        let mut dir = self.dir.try_clone()?;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            let stat = match at::statat(&dir, part, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => return Ok(true),
+                result => result?,
+            };
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => return Ok(!last),
+                FileType::Directory if last => return Ok(true),
+                FileType::Directory => dir = dir_at(&dir, part, false)?,
+                _ => bail!("{part:?} was replaced by a link or special file; restore or delete it"),
             }
-            Err(e) => Err(e),
         }
+        unreachable!()
     }
+
+    fn digest(&self, path: &str, file: &File, bytes: &mut u64) -> Result<String> {
+        let revision = revision(file)?;
+        let now = Instant::now();
+        let mut observed = self.observed.borrow_mut();
+        let known = observed.get(path).filter(|o| o.revision == revision);
+        if let Some(known) = known.filter(|o| o.trusted(now)) {
+            return Ok(known.hash.clone());
+        }
+        let since = known.map_or(now, |o| o.since);
+        let hash = hash_file(file)?;
+        ensure!(
+            self::revision(file)? == revision,
+            "file changed while hashing"
+        );
+        *bytes = bytes.saturating_add(revision.2);
+        observed.insert(
+            path.to_owned(),
+            Observed {
+                revision,
+                since,
+                hashed: now,
+                hash: hash.clone(),
+            },
+        );
+        Ok(hash)
+    }
+
     pub fn scan(&self) -> Result<(BTreeMap<String, String>, u64)> {
         let mut bytes = 0u64;
         let mut files = BTreeMap::new();
@@ -365,15 +463,22 @@ impl Tree {
                 let (parent, leaf) = self.parent(&prefix, false)?;
                 dir_at(&parent, leaf, false)?
             };
-            if let Some((work, _)) = work_dir(&dir, Some(self.id), false)? {
-                recover(&dir, &work)?;
+            let work = work_dir(&dir, Some(self.id), false)
+                .with_context(|| format!("checking folder {prefix:?}"))?;
+            if let Some((work, _)) = &work {
+                recover(&dir, work)?;
             } else {
                 ensure!(
                     !prefix.is_empty(),
                     "root folder marker disappeared during sync"
                 );
             }
-            for name in names(&dir)? {
+            let names = names(&dir).with_context(|| format!("reading folder {prefix:?}"))?;
+            if let ([_], Some((work, _)), false) = (names.as_slice(), &work, prefix.is_empty()) {
+                retire(&dir, work)?;
+                continue;
+            }
+            for name in names {
                 if name == WORK {
                     continue;
                 }
@@ -388,14 +493,19 @@ impl Tree {
                     FileType::Directory => directories.push(path),
                     FileType::RegularFile => {
                         ensure!(files.len() < MAX_PATHS, "too many files");
-                        let hash = hash_file(&regular(&dir, &name)?)?;
-                        bytes = bytes.saturating_add(stat.st_size as u64);
+                        let hash = regular(&dir, &name)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|file| self.digest(&path, &file, &mut bytes))
+                            .with_context(|| format!("reading {path:?}"))?;
                         files.insert(path, hash);
                     }
                     _ => (),
                 }
             }
         }
+        self.observed
+            .borrow_mut()
+            .retain(|path, _| files.contains_key(path));
         Ok((files, bytes))
     }
     pub fn incoming(&self, path: &str) -> Result<Incoming> {
@@ -468,6 +578,13 @@ impl Incoming {
             if let Some(saved) = saved {
                 restore(&saved, &self.parent, &self.name)?;
             }
+            let blocked = at::statat(&self.parent, &*self.name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory);
+            ensure!(
+                !blocked,
+                "a folder named {:?} is in the way; move or delete it, then sync again",
+                self.name
+            );
             return Err(e).context("installing received file without overwriting a new local file");
         }
         self.parent.sync_all()?;
@@ -527,6 +644,55 @@ mod tests {
             assert!(check_path(path).is_err(), "{path:?}");
         }
         assert!(check_path("photo album/.hidden/猫.jpg").is_ok());
+    }
+
+    #[test]
+    fn idle_scans_reuse_settled_digests_until_a_file_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Tree::register(root.path())?;
+        let tree = Tree::open(root.path(), id)?;
+        fs::write(root.path().join("item"), "original")?;
+        let (first, bytes) = tree.scan()?;
+        assert_eq!(bytes, 8);
+        // A recent change may still hide a second one, so it is read again.
+        assert_eq!(tree.scan()?, (first.clone(), 8));
+        let rewind = |since: u64, hashed: u64| {
+            let mut observed = tree.observed.borrow_mut();
+            let item = observed.get_mut("item").unwrap();
+            let now = Instant::now();
+            item.since = now - Duration::from_secs(since);
+            item.hashed = now - Duration::from_secs(hashed);
+        };
+        rewind(61, 0);
+        assert_eq!(tree.scan()?, (first.clone(), 0));
+        rewind(700, 601);
+        assert_eq!(tree.scan()?, (first.clone(), 8));
+        rewind(61, 0);
+        fs::write(root.path().join("item"), "modified")?;
+        let (second, bytes) = tree.scan()?;
+        assert_eq!(bytes, 8);
+        assert_ne!(first, second);
+        fs::remove_file(root.path().join("item"))?;
+        assert_eq!(tree.scan()?.0, BTreeMap::new());
+        assert!(tree.observed.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn folders_left_empty_can_be_deleted_normally() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Tree::register(root.path())?;
+        let tree = Tree::open(root.path(), id)?;
+        let mut incoming = tree.incoming("album/photo")?;
+        incoming.file.write_all(b"data")?;
+        incoming.commit(None, None)?;
+        let (files, _) = tree.scan()?;
+        tree.discard("album/photo", &files["album/photo"])?;
+        assert!(fs::remove_dir(root.path().join("album")).is_err());
+        assert!(tree.scan()?.0.is_empty());
+        fs::remove_dir(root.path().join("album"))?;
+        assert!(root.path().join(WORK).is_dir());
+        Ok(())
     }
 
     #[test]

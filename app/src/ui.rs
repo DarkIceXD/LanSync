@@ -83,6 +83,7 @@ pub(crate) fn error(message: Signal<String>) -> impl IntoElement {
         .p_3()
         .rounded_lg()
         .bg(move || theme().destructive.opacity(0.09))
+        .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
         .child(
             text(move || message.get())
                 .text_sm()
@@ -165,14 +166,16 @@ pub(crate) fn actions() -> View {
 }
 
 pub(crate) fn field(
+    label: &'static str,
     hint: &'static str,
     draft: Signal<String>,
     submit: impl Fn() + 'static,
 ) -> impl IntoElement {
     input()
         .test_id("entry")
-        .label(hint)
+        .label(label)
         .placeholder(hint)
+        .auto_focus(true)
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
         .value(move || draft.get())

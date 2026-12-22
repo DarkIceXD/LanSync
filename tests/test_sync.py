@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -720,6 +721,50 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), b"old content")
             self.sync(port)
             self.assertEqual(dest.read_bytes(), source.read_bytes())
+
+    def test_file_replaced_by_folder_syncs_and_blocked_names_explain_recovery(self):
+        self.configure()
+        (self.host / "item").write_text("file")
+        with self.server() as port:
+            self.sync(port)
+            (self.host / "item").unlink()
+            (self.host / "item").mkdir()
+            (self.host / "item/inner").write_text("nested")
+            self.sync(port)
+            self.assertEqual((self.guest / "item/inner").read_text(), "nested")
+            shutil.rmtree(self.host / "item")
+            (self.host / "item").write_text("file again")
+            failure = self.sync(port, status=1)
+            self.assertIn('a folder named "item" is in the way', failure.stderr)
+            self.assertEqual((self.guest / "item/inner").read_text(), "nested")
+            shutil.rmtree(self.guest / "item")
+            self.sync(port)
+        self.assertEqual((self.guest / "item").read_text(), "file again")
+
+    def test_interrupted_work_directory_setup_is_completed(self):
+        self.configure()
+        (self.host / "photos").mkdir()
+        (self.host / "photos/one").write_text("one")
+        # Pausing sends SIGTERM, which can land before the marker is written.
+        for owner in (None, b"", b"lansync-dir-v1\nhalf"):
+            work = self.guest / "photos/.lansync-work"
+            work.mkdir(parents=True)
+            if owner is not None:
+                (work / "owner").write_bytes(owner)
+            with self.server() as port:
+                self.sync(port)
+                self.assertEqual((self.guest / "photos/one").read_text(), "one")
+                shutil.rmtree(self.guest / "photos")
+                self.sync(port)
+                (self.host / "photos").mkdir(exist_ok=True)
+                (self.host / "photos/one").write_text("one")
+        # Anything else under the reserved name is not ours to adopt.
+        work = self.guest / "foreign/.lansync-work"
+        work.mkdir(parents=True)
+        (work / "data").write_text("keep")
+        with self.server() as port:
+            self.assertIn("unrecognized .lansync-work", self.sync(port, status=1).stderr)
+        self.assertEqual((work / "data").read_text(), "keep")
 
     def test_symlink_and_missing_mount_do_not_delete_data(self):
         self.configure()

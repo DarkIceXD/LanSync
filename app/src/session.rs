@@ -1,12 +1,12 @@
 //! Serialized configuration commands for the CLI and the local address preference.
-use crate::supervisor::{Live, Supervisor};
-use anyhow::{Context, Result, ensure};
-use lansync_contract::{Profile, ProfileRole};
+use crate::supervisor::{Live, Supervisor, engine_error};
+use anyhow::{Context, Result, bail, ensure};
+use lansync_contract::{DEFAULT_PORT, Profile, ProfileRole};
 use std::{
     ffi::OsStr,
     fs,
     io::Write,
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -61,11 +61,10 @@ impl Session {
         let written = input.map_or(Ok(()), |code| writeln!(pipe, "{code}"));
         drop(pipe);
         let result = child.wait_with_output()?;
-        ensure!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        );
+        if !result.status.success() {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            bail!(engine_error(&stderr).unwrap_or_else(|| stderr.trim().to_owned()));
+        }
         written?;
         Ok(result.stdout)
     }
@@ -105,12 +104,13 @@ impl Session {
                 _ => Ok(()),
             };
         }
-        ensure!(
-            address
-                .parse::<SocketAddrV4>()
-                .is_ok_and(|addr| addr.port() != 0),
-            "Enter an IPv4 address and port, or leave the field blank."
-        );
+        let address = address
+            .parse::<Ipv4Addr>()
+            .map(|ip| SocketAddrV4::new(ip, DEFAULT_PORT))
+            .or_else(|_| address.parse::<SocketAddrV4>())
+            .ok()
+            .filter(|addr| addr.port() != 0)
+            .context("Enter an IPv4 address such as 192.168.1.20, or leave the field blank.")?;
         let temp = tempfile::NamedTempFile::new_in(&self.state)?;
         writeln!(temp.as_file(), "{address}")?;
         temp.as_file().sync_all()?;

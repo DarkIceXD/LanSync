@@ -21,6 +21,7 @@ pub struct Profile {
 }
 
 pub const EVENT_VERSION: u8 = 1;
+pub const DEFAULT_PORT: u16 = 43174;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Report {

@@ -148,14 +148,23 @@ public final class SyncDocuments extends DocumentsProvider {
   public String createDocument(String parent, String mime, String name)
       throws FileNotFoundException {
     if (!safe(name)) throw new FileNotFoundException();
-    File f = new File(resolve(parent), name);
-    try {
-      if (Document.MIME_TYPE_DIR.equals(mime) ? !f.mkdir() : !f.createNewFile())
-        throw new IOException();
-    } catch (IOException e) {
-      throw new FileNotFoundException("Could not create file");
+    boolean folder = Document.MIME_TYPE_DIR.equals(mime);
+    File dir = resolve(parent);
+    int dot = folder ? -1 : name.lastIndexOf('.');
+    String stem = dot > 0 ? name.substring(0, dot) : name;
+    String extension = dot > 0 ? name.substring(dot) : "";
+    // Like Android's own storage, number a new file instead of refusing a used name.
+    for (int copy = 0; copy < 100; copy++) {
+      String unique = copy == 0 ? name : stem + " (" + copy + ")" + extension;
+      File f = new File(dir, unique);
+      try {
+        if (folder ? f.mkdir() : f.createNewFile()) return parent + "/" + unique;
+        if (!f.exists()) break;
+      } catch (IOException e) {
+        break;
+      }
     }
-    return parent + "/" + name;
+    throw new FileNotFoundException("Could not create file");
   }
 
   @Override

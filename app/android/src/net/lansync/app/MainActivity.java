@@ -157,9 +157,11 @@ public final class MainActivity extends Activity {
       notificationPending = false;
       startSync();
     }
-    if (request == STORAGE
-        && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            == PackageManager.PERMISSION_GRANTED) pickTree();
+    if (request == STORAGE) {
+      if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+          == PackageManager.PERMISSION_GRANTED) pickTree();
+      else nsh.send("error", "Allow storage access in Android settings to use a shared folder.");
+    }
   }
 
   private void browse(File folder) {

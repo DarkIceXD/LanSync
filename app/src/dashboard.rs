@@ -1,7 +1,7 @@
 mod views;
 // The window owns the editor, asynchronous profile operations and live updates.
 use crate::{
-    Action, Live, Session,
+    Action, Live, Session, Status,
     ui::{
         self,
         ButtonStyle::{OnAccent, Primary, Secondary},

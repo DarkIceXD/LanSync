@@ -47,6 +47,8 @@ sequenceDiagram
 
 LANSync syncs regular files with UTF-8 paths, including hidden files. It skips empty directories, symbolic links and filesystem metadata.
 
+While sync is running, files whose size and timestamps haven't changed are reread about every 10 minutes instead of every round.
+
 ## What if two devices edit the same file offline?
 
 **LANSync keeps both edits.** If your laptop and phone independently change `notes.txt`, both devices get `notes.txt` and a file like `notes (conflict-a1b2c3d4e5f6).txt`. Both files sync to other peers.
@@ -92,6 +94,8 @@ Discovery uses UDP 43173. Sync uses TCP 43174 by default. If discovery fails, en
 <summary>Storage and recovery</summary>
 
 Keep the Linux profile outside the synced folder. Keys and history live in `$XDG_STATE_HOME/lansync` or `~/.local/state/lansync`. Leave `.lansync-work` directories in place for recovery.
+
+If you replace a folder with a file of the same name, other devices keep the folder and report that it is in the way. Move or delete it there, then sync again.
 
 LANSync tries numbered names if a conflict copy would overwrite another file. If it can't find a safe name, it leaves both originals in place and reports an unresolved conflict. Rename one version manually and sync again.
 

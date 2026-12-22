@@ -148,7 +148,8 @@ pub fn read_profile(state: &Path, invitation: bool, peer_count: bool) -> Result<
     if !path.try_exists()? {
         return Ok(None);
     }
-    let config: Config = serde_json::from_reader(fs::File::open(path)?)?;
+    let config: Config = serde_json::from_reader(fs::File::open(&path)?)
+        .with_context(|| format!("the sync profile {} is damaged", path.display()))?;
     let count = config.peer_count();
     let invitation = config
         .pending()

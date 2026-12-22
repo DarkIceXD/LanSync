@@ -66,7 +66,7 @@ case "$3" in
   profile) echo '{"role":"Host","folder":"/sync","paired":true}' ;;
   run)
     echo 'Sync complete. Conflicts 0' >&2
-    echo 'connection failed' >&2
+    echo 'lansync: connection failed' >&2
     exit 1 ;;
 esac
 "#,
@@ -83,6 +83,7 @@ esac
         let live = session.live();
         assert_eq!(live.status, Status::Failed);
         assert!(live.activity.contains("connection failed"));
+        assert_eq!(live.failure, "Connection failed");
         assert!(live.last_sync.is_empty());
     }
 }

@@ -54,8 +54,17 @@ pub struct Live {
     pub status: Status,
     pub last_sync: String,
     pub activity: String,
+    // Why the engine stopped by itself. Empty unless the status is Failed.
+    pub failure: String,
     // Invalidates the displayed profile when a pin commits. This is not a peer count.
     pub profile_revision: u64,
+}
+
+// The CLI prefixes its final error for terminal readers. Show it as a sentence.
+pub(crate) fn engine_error(line: &str) -> Option<String> {
+    let message = line.trim().strip_prefix("lansync: ")?;
+    let mut chars = message.chars();
+    Some(chars.next()?.to_uppercase().chain(chars).collect())
 }
 
 #[derive(Default)]
@@ -76,7 +85,8 @@ impl Progress {
     fn event(&mut self, event: Event) {
         let status = match event {
             Event::RoundCompleted { conflicts } => {
-                self.live.last_sync = Local::now().format("%H:%M:%S").to_string();
+                // Sync can stay idle for days, so a time alone is ambiguous.
+                self.live.last_sync = Local::now().format("%b %-d, %H:%M:%S").to_string();
                 Some(Status::Synced { conflicts })
             }
             Event::PeerPinned { .. } => {
@@ -121,7 +131,11 @@ impl Supervisor {
         self.changed.notify_all();
     }
     fn diagnostic(&self, line: &str) {
-        self.progress.lock().unwrap().log(line);
+        let mut p = self.progress.lock().unwrap();
+        if let Some(message) = engine_error(line) {
+            p.live.failure = message;
+        }
+        p.log(line);
     }
     fn record(&self, line: &[u8]) {
         match serde_json::from_slice::<Report>(line) {
@@ -151,7 +165,11 @@ impl Supervisor {
             .stderr(Stdio::piped());
         let supervisor = self.clone();
         let (ready, result) = mpsc::sync_channel(1);
-        self.progress.lock().unwrap().live.status = Status::Starting;
+        {
+            let mut p = self.progress.lock().unwrap();
+            p.live.status = Status::Starting;
+            p.live.failure.clear();
+        }
         // The parent-death signal follows the spawning thread. Keep it alive until reap.
         let worker = thread::Builder::new()
             .name("lansync-engine".into())
@@ -191,8 +209,12 @@ impl Supervisor {
                     .is_ok_and(|s| s.success() || s.signal() == Some(15));
                 p.pid = None;
                 p.live.status = if stopped {
+                    p.live.failure.clear();
                     Status::Paused
                 } else {
+                    if p.live.failure.is_empty() {
+                        p.live.failure = "The sync engine stopped unexpectedly.".into();
+                    }
                     Status::Failed
                 };
                 supervisor.changed.notify_all();

@@ -8,7 +8,7 @@ use lansync_contract::ProfileRole;
 use serde::{de::DeserializeOwned, Serialize};
 use snow::{HandshakeState, TransportState};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::TcpStream,
     time::Duration,
 };
@@ -16,21 +16,34 @@ use std::{
 pub const CHUNK: usize = 48 * 1024;
 const MAX_RECORD: usize = 65535;
 
+// Raw socket errors do not say that the reason is on the other device.
+fn link_error(e: io::Error) -> anyhow::Error {
+    use io::ErrorKind::*;
+    let message = match e.kind() {
+        UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted => {
+            "the other device ended the session; check its activity if this repeats"
+        }
+        WouldBlock | TimedOut => "the other device stopped responding",
+        _ => return e.into(),
+    };
+    anyhow::anyhow!(message)
+}
+
 fn send_record(socket: &mut TcpStream, body: &[u8]) -> Result<()> {
     let len = u16::try_from(body.len())?;
-    socket.write_all(&len.to_be_bytes())?;
-    socket.write_all(body)?;
+    socket.write_all(&len.to_be_bytes()).map_err(link_error)?;
+    socket.write_all(body).map_err(link_error)?;
     Ok(())
 }
 fn read_record(socket: &mut TcpStream, buffer: &mut [u8]) -> Result<usize> {
     let mut size = [0; 2];
-    socket.read_exact(&mut size)?;
+    socket.read_exact(&mut size).map_err(link_error)?;
     let size = u16::from_be_bytes(size) as usize;
     ensure!(
         size > 0 && size <= buffer.len(),
         "invalid encrypted record length"
     );
-    socket.read_exact(&mut buffer[..size])?;
+    socket.read_exact(&mut buffer[..size]).map_err(link_error)?;
     Ok(size)
 }
 

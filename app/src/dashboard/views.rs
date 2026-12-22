@@ -52,16 +52,29 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
         .child(when(
             move || s.editor.get().is_none() && !s.error.get().is_empty(),
             move || {
-                let reload = ui::button(
-                    "Reload profile",
+                // Only a failed launch leaves nothing else to act on.
+                let resolve = ui::button(
+                    move || {
+                        if s.loaded.get() {
+                            "Dismiss"
+                        } else {
+                            "Try again"
+                        }
+                    },
                     Secondary,
                     move || s.busy.get(),
-                    move || s.run(s.reload()),
+                    move || {
+                        if s.loaded.get_untracked() {
+                            s.error.set(String::new());
+                        } else {
+                            s.run(s.reload());
+                        }
+                    },
                 );
                 view()
                     .gap_2()
                     .child(ui::error(s.error))
-                    .child(ui::actions().child(reload))
+                    .child(ui::actions().child(resolve))
             },
         ))
         .child(
@@ -95,7 +108,12 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                         .child(when(paired, move || activity(s)))
                 },
             )
-            .otherwise(|| ui::note("Opening profile…")),
+            .otherwise(move || {
+                when(
+                    move || s.error.with(String::is_empty),
+                    || ui::note("Opening profile…"),
+                )
+            }),
         );
     view()
         .flex_1()
@@ -215,9 +233,23 @@ fn status(s: Dashboard) -> impl IntoElement {
             let Some(p) = s.profile.get() else {
                 return String::new();
             };
+            match s.live.with(|l| (l.status, l.failure.clone())) {
+                (Status::Failed, failure) if !failure.is_empty() => return failure,
+                (Status::Synced { conflicts }, _) if conflicts > 0 => {
+                    return format!(
+                        "{conflicts} {} not synced. See Recent activity, rename one version, and it will sync again.",
+                        if conflicts == 1 {
+                            "file was"
+                        } else {
+                            "files were"
+                        }
+                    );
+                }
+                _ => (),
+            }
             let mut label = match (p.peer_count.unwrap_or(0), p.role) {
                 (0, _) => "Awaiting first connection".into(),
-                (_, ProfileRole::Joined) => "Paired · Automatic host selection".into(),
+                (_, ProfileRole::Joined) => "Paired · Connects automatically".into(),
                 (1, _) => "1 paired device".into(),
                 (count, _) => format!("{count} paired devices"),
             };
@@ -238,7 +270,7 @@ fn status(s: Dashboard) -> impl IntoElement {
                     }
                 },
                 OnAccent,
-                move || s.busy.get(),
+                move || s.busy.get() || s.live.with(|l| l.status == Status::Stopping),
                 move || s.sync(),
             )
             .into_element(),
@@ -254,7 +286,7 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
                 if s.invitation().is_empty() {
                     "Invite another device to sync this folder."
                 } else {
-                    "Use the invitation below to pair a device."
+                    "Use the pairing code above to add a device."
                 }
             } else {
                 "Devices connect automatically on your local network."
@@ -311,7 +343,7 @@ fn activity(s: Dashboard) -> impl IntoElement {
                 s.run(async move {
                     if confirmed(
                         "Set up a new connection?",
-                        "This device will forget its paired devices and sync history.".into(),
+                        "This device will forget its paired devices and sync history. Your files stay in the folder. Pairing again needs a new code.".into(),
                         "Set up again",
                     )
                     .await?
@@ -325,9 +357,9 @@ fn activity(s: Dashboard) -> impl IntoElement {
 }
 
 fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
-    let (hint, submit) = match mode {
-        Editor::Join => ("Pairing code", "Join"),
-        Editor::Address => ("192.168.1.20:43174", "Save"),
+    let (label, hint, submit) = match mode {
+        Editor::Join => ("Pairing code", "Pairing code", "Join"),
+        Editor::Address => ("Preferred device address", "192.168.1.20", "Save"),
     };
     let icon = match mode {
         Editor::Join => Icon::Code,
@@ -343,11 +375,11 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
     );
     if mode == Editor::Address {
         body = body.child(ui::note(
-            "Leave blank for automatic LAN discovery. To prefer a device, enter its IPv4 address and port. Use the invitation creator for the first sync.",
+            "Leave blank to find devices automatically. To prefer one, enter its IPv4 address, adding a port only if it doesn’t use 43174. Use the invitation creator for the first sync.",
         ));
     }
     let content = body
-        .child(ui::field(hint, s.draft, move || s.submit(mode)))
+        .child(ui::field(label, hint, s.draft, move || s.submit(mode)))
         .child(when(
             move || !s.error.get().is_empty(),
             move || ui::error(s.error),
