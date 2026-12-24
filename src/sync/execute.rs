@@ -1,15 +1,14 @@
 use super::conflict::{Copies, CopyPlan};
-use super::plan::{decide, pairs, Action, Snapshot};
+use super::plan::{Action, decide, pairs};
 use crate::{
+    control::{Control, Event},
     files::{Incoming, Tree},
     model::{Entry, Manifest},
-    report::Reporter,
-    store::History,
-    wire::{Channel, CHUNK},
+    store::Store,
+    wire::{CHUNK, Channel},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
-use lansync_contract::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -33,7 +32,12 @@ fn send_bytes(ch: &mut Channel, tree: &Tree, path: &str) -> Result<()> {
     }
     ch.send(&[])
 }
-fn receive_bytes(ch: &mut Channel, tree: &Tree, path: &str, hash: &str) -> Result<Incoming> {
+fn receive_bytes<'a>(
+    ch: &mut Channel,
+    tree: &'a Tree,
+    path: &str,
+    hash: &str,
+) -> Result<Incoming<'a>> {
     let mut incoming = tree.incoming(path)?;
     let mut digest = Sha256::new();
     loop {
@@ -54,24 +58,23 @@ fn receive_bytes(ch: &mut Channel, tree: &Tree, path: &str, hash: &str) -> Resul
 
 pub(super) struct Executor<'a> {
     pub ch: &'a mut Channel,
-    pub tree: &'a Tree,
-    pub history: History<'a>,
-    pub reporter: Reporter,
+    pub tree: &'a Tree<'a>,
+    pub store: &'a Store,
+    pub control: &'a Control,
 }
 
 impl Executor<'_> {
     pub fn execute(
         mut self,
-        mut snapshot: Snapshot,
+        mut index: Manifest,
         remote: &Manifest,
-        missing: &Entry,
-        copies: Copies,
-    ) -> Result<(usize, Manifest)> {
+        copies: &Copies,
+    ) -> Result<usize> {
         let mut conflicts = 0;
         // Keep the advertised view stable while applying remote changes. Each
         // received row is still journaled before acknowledging it on the wire.
         let mut updates = Manifest::new();
-        for (path, here, there) in pairs(&snapshot.index, remote, missing) {
+        for (path, here, there) in pairs(&index, remote) {
             if copies.reserved.contains(path) {
                 continue; // An existing copy is reconciled with its original.
             }
@@ -96,7 +99,7 @@ impl Executor<'_> {
                 Action::Resolve => {
                     let copy = copies.by_original.get(path);
                     if here.hash.is_some() && there.hash.is_some() && copy.is_none() {
-                        self.reporter.emit(Event::Conflict {
+                        self.control.emit(Event::Conflict {
                             path: path.to_owned(),
                             reason: "no safe name available for a conflict copy".to_owned(),
                         });
@@ -110,10 +113,10 @@ impl Executor<'_> {
             }
         }
         if !updates.is_empty() {
-            snapshot.index.extend(updates);
-            self.history.checkpoint(&snapshot.index)?
+            index.extend(updates);
+            self.store.checkpoint(&index)?;
         }
-        Ok((conflicts, snapshot.index))
+        Ok(conflicts)
     }
 
     fn resolve(
@@ -149,7 +152,7 @@ impl Executor<'_> {
 
         if keep_local {
             self.send_as(path, path, &original)?;
-            self.history.append_change(path, &original)?;
+            self.store.append_change(path, &original)?;
         } else {
             self.receive(
                 path,
@@ -159,7 +162,7 @@ impl Executor<'_> {
             )?;
         }
         updates.insert(path.to_owned(), original);
-        self.reporter.emit(Event::ConflictResolved {
+        self.control.emit(Event::ConflictResolved {
             path: path.to_owned(),
             copy: copy.map(|c| c.name.clone()),
         });
@@ -198,17 +201,17 @@ impl Executor<'_> {
                 let sibling = preserve.map(|c| c.name.rsplit('/').next().unwrap());
                 incoming.commit(previous, sibling)?;
                 if let Some(copy) = preserve {
-                    self.history.append_change(&copy.name, &copy.entry)?;
+                    self.store.append_change(&copy.name, &copy.entry)?;
                 }
             }
             None => self
                 .tree
                 .discard(path, previous.context("missing previous digest")?)?,
         }
-        self.history.append_change(path, source)?;
+        self.store.append_change(path, source)?;
         self.ch.write_json(&receipt)?;
 
-        self.reporter.emit(if source.hash.is_some() {
+        self.control.emit(if source.hash.is_some() {
             Event::Received {
                 path: path.to_owned(),
             }

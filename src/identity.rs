@@ -1,5 +1,5 @@
 //! Key generation and derivation shared by profiles, discovery and the channel.
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use snow::Builder;

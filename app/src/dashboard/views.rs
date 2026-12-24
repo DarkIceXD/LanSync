@@ -32,8 +32,8 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                         text(move || {
                             s.profile.with(|p| match p.as_ref().map(|p| &p.role) {
                                 None => "Not paired",
-                                Some(ProfileRole::Creator) => "Invitation creator",
-                                Some(ProfileRole::Joined) => "Joined device",
+                                Some(Role::Creator) => "Invitation creator",
+                                Some(Role::Joined) => "Joined device",
                             })
                         })
                         .text_xs()
@@ -170,24 +170,8 @@ fn detail_card(icon: Icon, title: &'static str) -> View {
 }
 
 fn folder_card(s: Dashboard) -> impl IntoElement {
-    let app_folder = move || {
-        s.session
-            .with(|v| v.app_folder.as_ref() == Some(&s.folder_path()))
-    };
     detail_card(Icon::Folder, "Sync folder")
-        .child(
-            ui::note(move || {
-                if app_folder() {
-                    "LANSync files".into()
-                } else {
-                    s.folder_path().display().to_string()
-                }
-            })
-            .select_text(),
-        )
-        .child(when(app_folder, || {
-            ui::note("Available in Android’s file picker.")
-        }))
+        .child(ui::note(move || platform::describe(&s.folder_path())).select_text())
         .child(ui::actions().mt(Length::Auto).child(ui::button(
             move || {
                 if s.profile.with(Option::is_some) {
@@ -214,7 +198,7 @@ fn pairing(s: Dashboard) -> impl IntoElement {
                     "Create invitation",
                     Primary,
                     move || s.busy.get(),
-                    move || s.run(s.command(Action::Invite(s.folder_path()))),
+                    move || s.invite(),
                 ))
                 .child(ui::button(
                     "Enter pairing code",
@@ -247,9 +231,9 @@ fn status(s: Dashboard) -> impl IntoElement {
                 }
                 _ => (),
             }
-            let mut label = match (p.peer_count.unwrap_or(0), p.role) {
+            let mut label = match (p.peers, p.role) {
                 (0, _) => "Awaiting first connection".into(),
-                (_, ProfileRole::Joined) => "Paired · Connects automatically".into(),
+                (_, Role::Joined) => "Paired · Connects automatically".into(),
                 (1, _) => "1 paired device".into(),
                 (count, _) => format!("{count} paired devices"),
             };
@@ -282,7 +266,7 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
     let locked = move || s.locked();
     detail_card(Icon::Settings, "Device settings")
         .child(ui::note(move || {
-            if s.host() {
+            if s.creator() {
                 if s.invitation().is_empty() {
                     "Invite another device to sync this folder."
                 } else {
@@ -300,15 +284,11 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
             ui::actions()
                 .mt(Length::Auto)
                 .child(when(
-                    move || s.host() && s.invitation().is_empty(),
-                    move || {
-                        ui::button("Add device", Secondary, locked, move || {
-                            s.run(s.command(Action::AddDevice))
-                        })
-                    },
+                    move || s.creator() && s.invitation().is_empty(),
+                    move || ui::button("Add device", Secondary, locked, move || s.add_device()),
                 ))
                 .child(when(
-                    move || !s.host(),
+                    move || !s.creator(),
                     move || {
                         ui::button("Connection", Secondary, locked, move || {
                             s.edit(Some(Editor::Address))
@@ -326,10 +306,10 @@ fn activity(s: Dashboard) -> impl IntoElement {
                 ui::note(move || {
                     s.live.with(|l| {
                         if l.activity.is_empty() {
-                            "No transfers yet.".into()
-                        } else {
-                            l.activity.clone()
+                            return "No transfers yet.".into();
                         }
+                        let lines: Vec<_> = l.activity.iter().map(String::as_str).collect();
+                        lines.join("\n")
                     })
                 })
                 .select_text(),
@@ -339,20 +319,7 @@ fn activity(s: Dashboard) -> impl IntoElement {
             "Change folder or pairing",
             Secondary,
             move || s.locked(),
-            move || {
-                s.run(async move {
-                    if confirmed(
-                        "Set up a new connection?",
-                        "This device will forget its paired devices and sync history. Your files stay in the folder. Pairing again needs a new code.".into(),
-                        "Set up again",
-                    )
-                    .await?
-                    {
-                        s.command(Action::Unpair).await?;
-                    }
-                    Ok(())
-                })
-            },
+            move || s.unpair(),
         )))
 }
 
@@ -410,7 +377,13 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card);
-    let panel = panel.child(scroll().flex_shrink(1.0).child(content));
+    let panel = panel.child(
+        scroll()
+            .flex_shrink(1.0)
+            // Otherwise the first tap on a button only closes the keyboard.
+            .keyboard_taps(KeyboardTaps::Handled)
+            .child(content),
+    );
     dialog()
         .label(mode.title())
         .animation(if nsh_core::element::reduce_motion() {
@@ -426,11 +399,17 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
         .child(
             view()
                 .flex_1()
-                .p_safe_area()
-                .p_4()
-                .justify_center()
-                .items_center()
+                .pb_keyboard()
                 .bg(nsh_core::color::rgb(0x0b201a).to_hsla().opacity(0.56))
-                .child(panel),
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .p_safe_area()
+                        .p_4()
+                        .justify_center()
+                        .items_center()
+                        .child(panel),
+                ),
         )
 }

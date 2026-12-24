@@ -1,138 +1,182 @@
+//! Finds the devices of a group through encrypted LAN broadcasts.
+use crate::{
+    control::{Control, Event},
+    identity::key,
+    profile::{Config, Role},
+};
 use anyhow::{Context, Result};
-use chacha20poly1305::{aead::Aead, XChaCha20Poly1305, XNonce};
-use rand::{rngs::OsRng, RngCore};
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit},
+};
+use rustix::net::{
+    AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt::set_socket_reuseaddr,
+};
 use std::{
     collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    thread,
     time::{Duration, Instant},
 };
+
 const DISCOVERY: u16 = 43173;
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 pub const BEACON_TTL: Duration = Duration::from_secs(7);
 
-fn beacon(cipher: &XChaCha20Poly1305, payload: &[u8]) -> Vec<u8> {
-    let mut nonce = [0; 24];
-    OsRng.fill_bytes(&mut nonce);
-    let mut packet = nonce.to_vec();
-    packet.extend(
-        cipher
-            .encrypt(XNonce::from_slice(&nonce), payload)
-            .expect("short beacon"),
-    );
-    packet
-}
-fn decode(cipher: &XChaCha20Poly1305, packet: &[u8], len: usize) -> Option<Vec<u8>> {
-    if packet.len() != 24 + len + 16 {
-        return None;
-    }
-    cipher
-        .decrypt(XNonce::from_slice(&packet[..24]), &packet[24..])
-        .ok()
+fn seal(cipher: &XChaCha20Poly1305, payload: &[u8]) -> Vec<u8> {
+    let nonce: [u8; 24] = rand::random();
+    let sealed = cipher
+        .encrypt(XNonce::from_slice(&nonce), payload)
+        .expect("short beacon");
+    [&nonce[..], &sealed].concat()
 }
 
-pub fn advertise(ciphers: Vec<XChaCha20Poly1305>, payload: Vec<u8>) -> Result<()> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.set_broadcast(true)?;
-    thread::spawn(move || {
-        let mut failed = false;
-        loop {
-            let result = ciphers.iter().try_for_each(|cipher| {
-                socket
-                    .send_to(&beacon(cipher, &payload), (Ipv4Addr::BROADCAST, DISCOVERY))
-                    .map(|_| ())
-            });
-            if let Err(e) = result {
-                if !failed {
-                    eprintln!("LAN advertisement failed ({e}); the guest can use --connect.");
-                }
-                failed = true;
-            } else {
-                failed = false;
-            }
-            thread::sleep(BEACON_INTERVAL);
-        }
-    });
-    Ok(())
+fn unseal<const LEN: usize>(cipher: &XChaCha20Poly1305, packet: &[u8]) -> Option<[u8; LEN]> {
+    if packet.len() != 24 + LEN + 16 {
+        return None;
+    }
+    let (nonce, sealed) = packet.split_at(24);
+    let payload = cipher.decrypt(XNonce::from_slice(nonce), sealed).ok()?;
+    payload.try_into().ok()
 }
-pub fn discovery_socket() -> Result<UdpSocket> {
-    use rustix::net::{
-        bind, socket_with, sockopt::set_socket_reuseaddr, AddressFamily, SocketFlags, SocketType,
-    };
+
+// The creator announces its port under every invitation. Joined devices announce
+// their port and identity to the group.
+fn invitation_ciphers(config: &Config) -> impl Iterator<Item = XChaCha20Poly1305> {
+    config
+        .pairings()
+        .map(|pair| XChaCha20Poly1305::new(&key(&pair.secret, b"lan discovery").into()))
+}
+
+fn group_cipher(config: &Config) -> Option<XChaCha20Poly1305> {
+    let membership = config.membership.as_ref()?;
+    Some(XChaCha20Poly1305::new(
+        &key(&membership.discovery_key, b"group beacons").into(),
+    ))
+}
+
+fn beacons(config: &Config, port: u16) -> Vec<Vec<u8>> {
+    let port = port.to_be_bytes();
+    match config.role {
+        Role::Creator => invitation_ciphers(config)
+            .map(|cipher| seal(&cipher, &port))
+            .collect(),
+        Role::Joined => group_cipher(config)
+            .map(|cipher| seal(&cipher, &[&port[..], &config.identity()].concat()))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn listen() -> Result<UdpSocket> {
     let fd = socket_with(
         AddressFamily::INET,
         SocketType::DGRAM,
-        SocketFlags::CLOEXEC,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         None,
     )?;
     // Multiple local profiles can listen for their own encrypted broadcasts.
     set_socket_reuseaddr(&fd, true)?;
     bind(&fd, &SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY))
         .context("opening UDP discovery port")?;
-    let socket = UdpSocket::from(fd);
-    socket.set_nonblocking(true)?;
-    Ok(socket)
+    Ok(fd.into())
 }
 
-#[derive(Default)]
-pub struct Neighbors {
+pub struct Discovery {
+    sender: UdpSocket,
+    // The creator waits for other devices to call, so it does not listen.
+    receiver: Option<UdpSocket>,
+    next_beacon: Instant,
+    warned: bool,
     creator: Option<(SocketAddr, Instant)>,
     members: BTreeMap<[u8; 32], (SocketAddr, Instant)>,
 }
 
-impl Neighbors {
-    pub fn refresh(
-        &mut self,
-        socket: &UdpSocket,
-        invitation: &XChaCha20Poly1305,
-        group: Option<&XChaCha20Poly1305>,
-        local_id: [u8; 32],
-    ) -> Result<()> {
+impl Discovery {
+    /// `optional`: the caller also knows an address, so it can do without listening.
+    pub fn open(role: Role, optional: bool, control: &Control) -> Result<Self> {
+        let sender = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        sender.set_broadcast(true)?;
+        let receiver = match role {
+            Role::Creator => None,
+            Role::Joined => match listen() {
+                Ok(socket) => Some(socket),
+                Err(e) if optional => {
+                    control.emit(Event::Warning(format!("Discovery unavailable: {e:#}")));
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        Ok(Self {
+            sender,
+            receiver,
+            next_beacon: Instant::now(),
+            warned: false,
+            creator: None,
+            members: BTreeMap::new(),
+        })
+    }
+
+    /// Announces this device when that is due and reads what others announced.
+    pub fn poll(&mut self, config: &Config, port: u16, control: &Control) -> Result<()> {
         let now = Instant::now();
-        self.creator = self
-            .creator
-            .filter(|(_, seen)| now.duration_since(*seen) < BEACON_TTL);
-        self.members
-            .retain(|_, (_, seen)| now.duration_since(*seen) < BEACON_TTL);
+        if now >= self.next_beacon {
+            self.next_beacon = now + BEACON_INTERVAL;
+            let sent = beacons(config, port).iter().try_for_each(|beacon| {
+                self.sender
+                    .send_to(beacon, (Ipv4Addr::BROADCAST, DISCOVERY))
+                    .map(drop)
+            });
+            if let Err(e) = &sent
+                && !self.warned
+            {
+                control.emit(Event::Warning(format!(
+                    "LAN announcements fail ({e}); other devices can connect by address."
+                )));
+            }
+            self.warned = sent.is_err();
+        }
+        let fresh = |seen: Instant| now.duration_since(seen) < BEACON_TTL;
+        self.creator = self.creator.filter(|(_, seen)| fresh(*seen));
+        self.members.retain(|_, (_, seen)| fresh(*seen));
+        let Some(receiver) = &self.receiver else {
+            return Ok(());
+        };
+        let invitations: Vec<_> = invitation_ciphers(config).collect();
+        let group = group_cipher(config);
         let mut packet = [0; 128];
         for _ in 0..128 {
-            let (n, from) = match socket.recv_from(&mut packet) {
-                Ok(data) => data,
+            let (size, from) = match receiver.recv_from(&mut packet) {
+                Ok(received) => received,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             };
-            let bytes = &packet[..n];
-            if let Some(data) = decode(invitation, bytes, 2) {
-                let port = u16::from_be_bytes([data[0], data[1]]);
-                if port != 0 {
-                    self.creator = Some((SocketAddr::new(from.ip(), port), now));
-                }
-            } else if let Some(data) = group.and_then(|cipher| decode(cipher, bytes, 34)) {
-                let peer: [u8; 32] = data[2..].try_into()?;
-                let port = u16::from_be_bytes([data[0], data[1]]);
-                if peer != local_id && port != 0 {
-                    self.members
-                        .insert(peer, (SocketAddr::new(from.ip(), port), now));
-                }
+            let packet = &packet[..size];
+            let address = |high, low| SocketAddr::new(from.ip(), u16::from_be_bytes([high, low]));
+            if let Some([high, low]) = invitations.iter().find_map(|c| unseal(c, packet)) {
+                self.creator = Some((address(high, low), now));
+            } else if let Some([high, low, peer @ ..]) =
+                group.as_ref().and_then(|c| unseal::<34>(c, packet))
+            {
+                self.members.insert(peer, (address(high, low), now));
             }
         }
         Ok(())
     }
 
-    pub fn elected(
+    /// The device to call next: the creator, or else the lowest-ranked member.
+    // Every device sees the same ordering. Only call a lower-ranked member, so
+    // two devices never wait for each other to accept their call.
+    pub fn elect(
         &self,
-        local_id: [u8; 32],
+        local: [u8; 32],
         available: impl Fn(&SocketAddr) -> bool,
     ) -> Option<SocketAddr> {
-        if let Some((addr, _)) = self.creator.filter(|(addr, _)| available(addr)) {
-            return Some(addr);
-        }
-        // Every device sees the same ordering. Only dial a lower-ranked member
-        // so two peers never wait for each other to accept an outbound session.
-        self.members
-            .range(..local_id)
-            .map(|(_, (addr, _))| *addr)
+        self.creator
+            .iter()
+            .chain(self.members.range(..local).map(|(_, seen)| seen))
+            .map(|(address, _)| *address)
             .find(available)
     }
 }

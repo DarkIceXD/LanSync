@@ -1,8 +1,15 @@
+[workspace]
+members = ["app"]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2024"
+
 [package]
 name = "lansync"
-version = "0.6.0"
-edition = "2024"
 description = "Encrypted multi-device directory sync for Linux and Android"
+version.workspace = true
+edition.workspace = true
 
 [profile.release]
 opt-level = 3
@@ -11,18 +18,16 @@ lto = true
 codegen-units = 1
 
 [dependencies]
-lansync-contract = { path = "contract" }
 anyhow = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 curve25519-dalek = "4"
 ed25519-dalek = { version = "2.2", features = ["serde"] }
 data-encoding = "2.6"
-fs2 = "0.4"
 hkdf = "0.12"
 rand = "0.8"
 rpassword = "7"
-rustix = { version = "1", features = ["fs", "process", "net"] }
+rustix = { version = "1", features = ["event", "fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

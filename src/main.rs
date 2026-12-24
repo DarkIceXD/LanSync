@@ -1,18 +1,6 @@
-mod discovery;
-mod files;
-mod identity;
-mod model;
-mod network;
-mod profile;
-mod report;
-mod store;
-mod sync;
-mod wire;
-
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use lansync_contract::ProfileRole;
-use profile::{default_state, display_code, make_code, parse_code, read_profile};
+use lansync::{Control, Event, Options, Store, default_state, parse_address, run};
 use std::{
     io::{self, IsTerminal},
     net::SocketAddrV4,
@@ -20,7 +8,6 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-use store::Store;
 
 #[derive(Parser)]
 #[command(
@@ -37,75 +24,43 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Forget this stopped device's pairing and sync history.
-    Unpair,
-    /// Read profile details for the GUI, including while sync is active.
-    Profile {
-        /// Include a pending host invitation. Only unused invitations are displayed.
-        #[arg(long)]
-        invitation: bool,
-        /// Include the number of pinned peers.
-        #[arg(long)]
-        peer_count: bool,
-    },
     /// Configure the first device and print a secret pairing code.
     Invite { folder: PathBuf },
-    /// Print a one-device invitation for this host’s existing folder while sync is stopped.
-    AddDevice,
     /// Configure a joining device. Paste the pairing code at the prompt or via stdin.
     Join { folder: PathBuf },
-    /// Sync with available devices, automatically choosing a host on the LAN.
+    /// Print a pairing code for one more device. Run this on the first device while sync is stopped.
+    AddDevice,
+    /// Forget this stopped device's pairing and sync history.
+    Unpair,
+    /// Sync with the available devices on the LAN.
     Run {
-        /// TCP listening port (default: 43174 when available).
+        /// TCP listening port (default: 43174, or any free port if that is taken).
         #[arg(long)]
         port: Option<u16>,
-        /// Preferred peer address on a joining device. With --once, use only this address.
-        #[arg(long, value_name = "IP:PORT")]
+        /// Address a joined device tries first. With --once, use only this address.
+        #[arg(long, value_name = "IP[:PORT]", value_parser = parse_address)]
         connect: Option<SocketAddrV4>,
-        /// Seconds between scans on the joining device.
+        /// Seconds between the rounds a joined device starts.
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=86400))]
         interval: u64,
         /// Exit after one sync round. Unresolved conflicts return exit status 2.
         #[arg(long)]
         once: bool,
-        /// Print a completion event after each successful scan.
+        /// Report every completed round.
         #[arg(long)]
         report: bool,
-        /// Write per-round timings and outgoing manifest statistics to stderr.
+        /// Report timings and manifest sizes of every round.
         #[arg(long)]
         stats: bool,
-        /// Stream versioned engine events on stdout. Diagnostics remain on stderr.
-        #[arg(long, value_enum, conflicts_with = "report")]
-        events: Option<report::Format>,
     },
 }
 
 fn app() -> Result<usize> {
     let cli = Cli::parse();
-    let state = match cli.state {
-        Some(dir) => dir,
-        None => default_state()?,
-    };
-    if let Command::Profile {
-        invitation,
-        peer_count,
-    } = cli.command
-    {
-        println!(
-            "{}",
-            serde_json::to_string(&read_profile(&state, invitation, peer_count)?)?
-        );
-        return Ok(0);
-    }
-    let store = Store::open(&state)?;
+    let store = Store::open(&cli.state.map_or_else(default_state, Ok)?)?;
     match cli.command {
-        Command::Profile { .. } => unreachable!(),
-        Command::AddDevice => println!("{}", display_code(&store.invite_device()?)),
-        Command::Unpair => store.unpair()?,
         Command::Invite { folder } => {
-            let secret = make_code();
-            store.init(&folder, ProfileRole::Creator, secret)?;
-            println!("{}", display_code(&secret));
+            println!("{}", store.invite(&folder)?);
             eprintln!(
                 "Share this code privately with the other device, then run lansync run on both."
             );
@@ -114,13 +69,13 @@ fn app() -> Result<usize> {
             let code = if io::stdin().is_terminal() {
                 rpassword::prompt_password("Pairing code: ")?
             } else {
-                let mut line = String::new();
-                io::stdin().read_line(&mut line)?;
-                line
+                io::read_to_string(io::stdin())?
             };
-            store.init(&folder, ProfileRole::Joined, parse_code(&code)?)?;
+            store.join(&folder, &code)?;
             eprintln!("Ready. Start lansync run on both devices to pair and sync.");
         }
+        Command::AddDevice => println!("{}", store.add_device()?),
+        Command::Unpair => store.unpair()?,
         Command::Run {
             port,
             connect,
@@ -128,29 +83,23 @@ fn app() -> Result<usize> {
             once,
             report,
             stats,
-            events,
         } => {
-            if let Ok(parent) = std::env::var("LANSYNC_SUPERVISOR_PID") {
-                use rustix::process::{getppid, set_parent_process_death_signal, Signal};
-                set_parent_process_death_signal(Some(Signal::TERM))?;
-                ensure!(
-                    getppid().map(|p| p.as_raw_nonzero().get()) == Some(parent.parse()?),
-                    "GUI supervisor has exited"
-                );
-            }
-            return network::run(
-                &store,
-                store.config()?,
+            let control = Control::new(move |event| {
+                if match event {
+                    Event::RoundCompleted { .. } => report,
+                    Event::Stats(_) => stats,
+                    _ => true,
+                } {
+                    eprintln!("{event}");
+                }
+            });
+            let options = Options {
                 port,
                 connect,
-                Duration::from_secs(interval),
+                interval: Duration::from_secs(interval),
                 once,
-                report::Reporter {
-                    events,
-                    report,
-                    stats,
-                },
-            );
+            };
+            return run(&store, options, &control);
         }
     }
     Ok(0)

@@ -11,7 +11,9 @@ import java.util.Locale;
 
 /** Makes the app-owned sync folder available through Android's system file picker. */
 public final class SyncDocuments extends DocumentsProvider {
-  static final String AUTHORITY = "net.lansync.app.files";
+  static final String AUTHORITY = "net.lansync.app.documents";
+  static final String ROOT = "files";
+  static final String HOME = "home";
   private static final String[] DOCS = {
     Document.COLUMN_DOCUMENT_ID,
     Document.COLUMN_DISPLAY_NAME,
@@ -34,7 +36,7 @@ public final class SyncDocuments extends DocumentsProvider {
   }
 
   private File root() throws IOException {
-    File file = Engine.folder(getContext()).getCanonicalFile();
+    File file = Platform.folder(getContext());
     if (!file.isDirectory() && !file.mkdirs() && !file.isDirectory()) throw new IOException();
     return file;
   }
@@ -51,9 +53,9 @@ public final class SyncDocuments extends DocumentsProvider {
   private File resolve(String id) throws FileNotFoundException {
     try {
       File file = root();
-      if (id.equals("home")) return file;
-      if (!id.startsWith("home/")) throw new IOException();
-      for (String part : id.substring(5).split("/", -1)) {
+      if (id.equals(HOME)) return file;
+      if (!id.startsWith(HOME + "/")) throw new IOException();
+      for (String part : id.substring(HOME.length() + 1).split("/", -1)) {
         if (!safe(part)) throw new IOException();
         file = new File(file, part);
         if (!file.equals(file.getCanonicalFile())) throw new IOException();
@@ -73,11 +75,11 @@ public final class SyncDocuments extends DocumentsProvider {
   public Cursor queryRoots(String[] projection) {
     MatrixCursor c = cursor(projection, ROOTS);
     c.newRow()
-        .add(Root.COLUMN_ROOT_ID, "files")
-        .add(Root.COLUMN_DOCUMENT_ID, "home")
+        .add(Root.COLUMN_ROOT_ID, ROOT)
+        .add(Root.COLUMN_DOCUMENT_ID, HOME)
         .add(Root.COLUMN_TITLE, "LANSync files")
         .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD)
-        .add(Root.COLUMN_ICON, R.drawable.mark);
+        .add(Root.COLUMN_ICON, getContext().getApplicationInfo().icon);
     return c;
   }
 
@@ -91,10 +93,10 @@ public final class SyncDocuments extends DocumentsProvider {
                     name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
     int flags =
         file.isDirectory() ? Document.FLAG_DIR_SUPPORTS_CREATE : Document.FLAG_SUPPORTS_WRITE;
-    if (!id.equals("home")) flags |= Document.FLAG_SUPPORTS_RENAME | Document.FLAG_SUPPORTS_DELETE;
+    if (!id.equals(HOME)) flags |= Document.FLAG_SUPPORTS_RENAME | Document.FLAG_SUPPORTS_DELETE;
     c.newRow()
         .add(Document.COLUMN_DOCUMENT_ID, id)
-        .add(Document.COLUMN_DISPLAY_NAME, id.equals("home") ? "LANSync files" : name)
+        .add(Document.COLUMN_DISPLAY_NAME, id.equals(HOME) ? "LANSync files" : name)
         .add(Document.COLUMN_MIME_TYPE, mime == null ? "application/octet-stream" : mime)
         .add(Document.COLUMN_SIZE, file.length())
         .add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
@@ -169,7 +171,7 @@ public final class SyncDocuments extends DocumentsProvider {
 
   @Override
   public String renameDocument(String id, String name) throws FileNotFoundException {
-    if (id.equals("home") || !safe(name)) throw new FileNotFoundException();
+    if (id.equals(HOME) || !safe(name)) throw new FileNotFoundException();
     File old = resolve(id);
     try {
       java.nio.file.Files.move(old.toPath(), new File(old.getParentFile(), name).toPath());
@@ -181,7 +183,7 @@ public final class SyncDocuments extends DocumentsProvider {
 
   @Override
   public void deleteDocument(String id) throws FileNotFoundException {
-    if (id.equals("home") || !resolve(id).delete())
+    if (id.equals(HOME) || !resolve(id).delete())
       throw new FileNotFoundException("Remove directory contents first");
   }
 }

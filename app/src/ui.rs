@@ -1,8 +1,8 @@
 //! Shared controls use NSH's semantic theme roles and native input behavior.
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_base::{button as pressable, input, theme};
 use nsh_core::{
     canvas::{LineCap, LineJoin},
+    color::rgb,
     prelude::*,
 };
 
@@ -192,16 +192,25 @@ pub(crate) fn field(
 }
 
 pub(crate) fn brand() -> View {
-    let mark = STANDARD.encode(include_bytes!("../assets/mark.png"));
+    // The app icon's artwork, drawn at any density.
+    let mark = canvas(
+        Painter::new()
+            .scale(40.0 / 48.0, 40.0 / 48.0)
+            .fill_color(rgb(0x184f40))
+            .fill_svg("M12 0 H36 Q48 0 48 12 V36 Q48 48 36 48 H12 Q0 48 0 36 V12 Q0 0 12 0 Z")
+            .stroke_style(rgb(0xdbf4bd))
+            .line_width(3.0)
+            .line_join(LineJoin::Round)
+            .line_cap(LineCap::Round)
+            .stroke_svg(
+                "M10 20 L16 14 H35 M30 9 L35 14 L30 19 M38 28 L32 34 H13 M18 29 L13 34 L18 39",
+            ),
+    );
     view()
         .flex_row()
         .gap_3()
         .items_center()
-        .child(
-            image(format!("data:image/png;base64,{mark}"))
-                .size(px(40.0))
-                .accessible(false),
-        )
+        .child(mark.size(px(40.0)).flex_shrink_0().accessible(false))
         .child(heading("LANSync").text_2xl().letter_spacing(px(-0.85)))
 }
 

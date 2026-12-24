@@ -1,46 +1,60 @@
-//! Exercise the real screen against temporary CLI profiles.
+//! Exercise the real screen and engine against temporary profiles.
 use super::*;
-use nsh_core::platform::{Idiom, Os};
+use lansync::{Control, Options, Store, run};
+use nsh_core::{
+    element::Root,
+    platform::{Idiom, Os},
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, Headless};
+use session::Status;
 use std::{
-    io::Write,
-    process::{Command, Stdio},
-    sync::Mutex,
-    time::Duration,
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 use tempfile::tempdir;
 
-fn engine() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        // Cargo runs this crate independently of the command-line package.
-        let target = std::env::current_exe()
-            .unwrap()
-            .ancestors()
-            .nth(3)
-            .unwrap()
-            .to_owned();
-        assert!(
-            Command::new("cargo")
-                .args(["build", "--locked", "--bin", "lansync", "--target-dir"])
-                .arg(&target)
-                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-                .status()
-                .unwrap()
-                .success()
-        );
-        target.join("debug/lansync")
-    })
-    .clone()
+fn root() -> Root {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../nsh.json")).expect("nsh.json");
+    Root::of::<App>()
+        .capabilities_json(&manifest["capabilities"].to_string())
+        .tokens(
+            nsh_base::Theme::from_json(include_str!("../assets/theme.json"))
+                .expect("theme.json")
+                .into_tokens(),
+        )
+}
+
+// Pairs one device with the running session and syncs it once.
+fn sync_guest(folder: &Path, code: &str, port: u16) -> PathBuf {
+    let store = Store::open(&folder.with_extension("state")).unwrap();
+    store.join(folder, code).unwrap();
+    let options = Options {
+        connect: Some(lansync::parse_address(&format!("127.0.0.1:{port}")).unwrap()),
+        once: true,
+        ..Options::default()
+    };
+    assert_eq!(run(&store, options, &Control::new(|_| ())).unwrap(), 0);
+    folder.to_owned()
+}
+
+fn port(session: &Session) -> u16 {
+    let live = session.live();
+    let line = live.activity.iter().find(|line| line.contains("TCP port"));
+    let digits = line.unwrap().rsplit(' ').next().unwrap();
+    digits.trim_end_matches('.').parse().unwrap()
 }
 
 #[test]
 fn desktop_pairing_sync_and_window_lifecycle() {
     let dir = tempdir().unwrap();
     let folder = dir.path().join("sync");
-    let session = Session::new(engine(), dir.path().join("profile"), None);
+    let session = Session::new(dir.path().join("profile"));
     assert!(SESSION.set(session.clone()).is_ok());
+    let invitation = || session.profile().unwrap().unwrap().invitation.unwrap();
     let mut config = EngineConfig::new(root());
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
@@ -48,49 +62,29 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Pair a device").unwrap();
     assert_eq!(app.window_ids().unwrap(), ["main"]);
-    app.send_host_event("folder", serde_json::json!(folder))
-        .unwrap();
+    app.on_open_dialog(vec![folder.clone()]).unwrap();
+    app.press("Choose folder").unwrap();
+    app.wait_for(folder.to_str().unwrap()).unwrap();
     app.press("Create invitation").unwrap();
     app.wait_for("Copy code").unwrap();
-    let code = session.profile().unwrap().unwrap().invitation.unwrap();
+    let code = invitation();
     assert!(app.screen().shows(&code));
     app.press("Copy code").unwrap();
     app.wait_for("Code copied").unwrap();
     assert_eq!(app.screen().clipboard(), Some(code.as_str()));
-    // Pair real child processes. A committed pin must refresh the invitation
-    // and device count without depending on the wording of a diagnostic.
+    fs::write(folder.join("notes"), "shared").unwrap();
+    // A committed pairing refreshes the invitation and device count.
     for count in 1..=2 {
-        let invitation = session.profile().unwrap().unwrap().invitation.unwrap();
-        if count == 2 {
-            assert_ne!(invitation, code);
-        }
-        let guest = dir.path().join(format!("guest-{count}"));
-        let mut cli = Command::new(engine());
-        cli.arg("--state").arg(guest.with_extension("state"));
-        let mut join = cli
-            .arg("join")
-            .arg(&guest)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
-        assert!(join.wait().unwrap().success());
+        let invitation = invitation();
+        assert_eq!(invitation == code, count == 1);
         app.press("Start sync").unwrap();
         app.wait_for("Waiting for peer").unwrap();
-        let Status::Listening { port } = session.live().status else {
-            panic!("expected a listener")
-        };
-        let result = Command::new(engine())
-            .arg("--state")
-            .arg(guest.with_extension("state"))
-            .args(["run", "--once", "--connect", &format!("127.0.0.1:{port}")])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+        let guest = sync_guest(
+            &dir.path().join(format!("guest-{count}")),
+            &invitation,
+            port(&session),
         );
+        assert_eq!(fs::read_to_string(guest.join("notes")).unwrap(), "shared");
         app.wait_for("Peer synced").unwrap();
         app.wait_for("Add device").unwrap();
         assert!(!app.screen().shows(&invitation));
@@ -115,6 +109,8 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     app.on_dialog(|_| DialogAnswer::Press("Set up again".into()));
     app.press("Change folder or pairing").unwrap();
     app.wait_for("Pair a device").unwrap();
+    // The former folder stays selected.
+    assert!(app.screen().shows(folder.to_str().unwrap()));
     app.press("Enter pairing code").unwrap();
     app.type_text("id:entry", "wrong").unwrap();
     app.press("role:button[Join]").unwrap();
@@ -125,109 +121,89 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     app.type_text("id:entry", &code).unwrap();
     app.press("role:button[Join]").unwrap();
     app.wait_for("Connection").unwrap();
-    app.press("Connection").unwrap();
-    app.type_text("id:entry", "999.1.1.1:1").unwrap();
-    app.press("Save").unwrap();
-    app.wait_for("Enter an IPv4 address such as 192.168.1.20, or leave the field blank.")
-        .unwrap();
-    app.clear("id:entry").unwrap();
-    app.type_text("id:entry", "127.0.0.1").unwrap();
-    app.press("Save").unwrap();
-    app.wait_for_gone("id:entry", Duration::from_secs(3))
-        .unwrap();
-    assert_eq!(session.address().unwrap(), "127.0.0.1:43174");
-    app.press("Connection").unwrap();
-    app.clear("id:entry").unwrap();
-    app.type_text("id:entry", "127.0.0.1:1").unwrap();
-    app.press("Save").unwrap();
-    app.wait_for_gone("id:entry", Duration::from_secs(3))
-        .unwrap();
-    assert_eq!(session.address().unwrap(), "127.0.0.1:1");
+    for (typed, saved) in [
+        ("999.1.1.1:1", None),
+        ("127.0.0.1", Some("127.0.0.1:43174")),
+        ("127.0.0.1:1", Some("127.0.0.1:1")),
+    ] {
+        app.press("Connection").unwrap();
+        app.clear("id:entry").unwrap();
+        app.type_text("id:entry", typed).unwrap();
+        app.press("Save").unwrap();
+        if saved.is_none() {
+            app.wait_for("Enter an IPv4 address such as 192.168.1.20")
+                .unwrap();
+            app.press("Cancel").unwrap();
+        }
+        app.wait_for_gone("id:entry", Duration::from_secs(3))
+            .unwrap();
+        let address = session.profile().unwrap().unwrap().address;
+        assert_eq!(address.map(|a| a.to_string()).as_deref(), saved);
+    }
+    // Nothing answers at the saved address.
     app.press("Start sync").unwrap();
-    app.wait_for("Pause sync").unwrap();
+    app.wait_for("Waiting to reconnect").unwrap();
     assert!(!app.screen().enabled("Connection").unwrap());
     app.press("Pause sync").unwrap();
     app.wait_for("Start sync").unwrap();
     // A failed start explains itself without a trip to the activity log.
-    let guest = session.profile().unwrap().unwrap().folder;
-    std::fs::rename(guest.join(".lansync-work"), dir.path().join("marker")).unwrap();
+    fs::rename(folder.join(".lansync-work"), dir.path().join("marker")).unwrap();
     app.press("Start sync").unwrap();
     app.wait_for("Sync folder marker is missing; check the mount or folder path")
         .unwrap();
     assert!(app.screen().shows("Sync stopped"));
-    // Host errors can be dismissed without reloading the profile.
-    app.send_host_event(
-        "error",
-        serde_json::json!("No installed app can open this file."),
-    )
-    .unwrap();
+    // Other errors can be dismissed without reloading the profile.
+    let lock = Store::open(&dir.path().join("profile")).unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Set up again".into()));
+    app.press("Change folder or pairing").unwrap();
     app.wait_for("Dismiss").unwrap();
     app.press("Dismiss").unwrap();
-    assert!(!app.screen().shows("No installed app can open this file."));
+    assert!(!app.screen().shows("Dismiss"));
+    drop(lock);
     app.press_window_close("main").unwrap();
     assert!(app.quit());
 }
 
-#[derive(Clone, Debug, PartialEq, Props)]
-struct PhoneProps {
-    directory: Prop<SharedString>,
-    binary: Prop<SharedString>,
-}
-
-#[component]
-fn Phone(props: PhoneProps) -> impl IntoElement {
-    let dir = PathBuf::from(props.directory.get().as_str());
-    dashboard::screen(Session::new(
-        PathBuf::from(props.binary.get().as_str()),
-        dir.join("profile"),
-        Some(dir.join("Sync")),
-    ))
+fn wait_until(session: &Session, status: impl Fn(Status) -> bool) -> Status {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = session.live().status;
+        if status(now) {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "still {now:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
-fn shared_folder_requires_confirmation_before_opening_android_settings() {
+fn a_run_can_stop_at_any_time_and_start_again() {
     let dir = tempdir().unwrap();
-    let directory = dir.path().display().to_string();
-    let binary = engine().display().to_string();
-    let root = Root::new::<Phone>(move || PhoneProps {
-        directory: Prop::new(directory.clone().into()),
-        binary: Prop::new(binary.clone().into()),
-    })
-    .capabilities_json(r#"{"host":["android"]}"#);
-    let mut config = EngineConfig::new(root);
-    config.environment.os = Os::Android;
-    config.viewport = Size::new(px(360.0), px(720.0));
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let record = calls.clone();
-    config.host.handle("android", move |call| {
-        let op = call.data()["op"].as_str().unwrap();
-        let choosing = op == "choose";
-        record.lock().unwrap().push(op.to_owned());
-        call.resolve(if choosing {
-            "needs-folder-access".into()
-        } else {
-            serde_json::Value::Null
-        });
-    });
-    let mut app = Headless::start(config).unwrap();
-    app.wait_for("Choose folder").unwrap();
-    for answer in ["Cancel", "Open settings"] {
-        app.on_dialog(move |d| {
-            DialogAnswer::Press(if d.title.as_deref() == Some("Sync folder") {
-                "Choose a shared folder".into()
-            } else {
-                answer.into()
-            })
-        });
-        app.press("Choose folder").unwrap();
+    let session = Session::new(dir.path().join("state"));
+    let folder = dir.path().join("sync");
+    session.change(|store| store.invite(&folder)).unwrap();
+    // The platform can call `run` after the user already paused, or without a start.
+    session.begin().unwrap();
+    assert!(session.begin().is_err());
+    session.stop();
+    session.run(|_| panic!("ran"));
+    assert_eq!(session.live().status, Status::Paused);
+    for _ in 0..3 {
+        session.begin().unwrap();
+        let worker = {
+            let session = session.clone();
+            thread::spawn(move || session.run(|_| ()))
+        };
+        wait_until(&session, |status| status == Status::Waiting);
+        assert!(session.change(Store::unpair).is_err());
+        // Someone who connects and stays silent must not delay the stop.
+        let _silent = std::net::TcpStream::connect(("127.0.0.1", port(&session))).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let stopped = Instant::now();
+        session.stop();
+        assert_eq!(session.live().status, Status::Stopping);
+        worker.join().unwrap();
+        assert!(stopped.elapsed() < Duration::from_secs(1));
+        assert_eq!(session.live().status, Status::Paused);
     }
-    app.on_dialog(|_| DialogAnswer::Press("LANSync files".into()));
-    app.press("Choose folder").unwrap();
-    assert_eq!(
-        *calls.lock().unwrap(),
-        ["choose", "choose", "folder-settings", "select-folder"],
-        "screen {:?}, dialogs {:?}",
-        app.screen().texts(),
-        app.screen().dialogs()
-    );
 }

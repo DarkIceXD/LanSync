@@ -1,218 +1,133 @@
+//! Accepts and places calls between devices. One thread runs one round at a time.
 use crate::{
-    discovery::{advertise, discovery_socket, Neighbors, BEACON_TTL},
+    control::{Control, Event},
+    discovery::{BEACON_TTL, Discovery},
     files::Tree,
-    identity::key,
-    model::{ConnectionSide, Manifest},
-    profile::{Config, Pairing},
-    report::Reporter,
+    model::Manifest,
+    profile::{DEFAULT_PORT, Role},
     store::Store,
-    sync,
-    wire::Channel,
+    sync::sync,
+    wire::Side,
 };
-use anyhow::{ensure, Context, Result};
-use chacha20poly1305::{aead::KeyInit, XChaCha20Poly1305};
-use lansync_contract::{Event, ProfileRole, DEFAULT_PORT};
+use anyhow::{Context, Result, anyhow, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
-    thread,
     time::{Duration, Instant},
 };
 
-fn round(
-    socket: TcpStream,
-    store: &Store,
-    tree: &Tree,
-    config: &mut Config,
-    side: ConnectionSide,
-    reporter: Reporter,
-) -> Result<usize> {
-    // Keep an incomplete pin or membership write out of subsequent sessions.
-    let mut active = store.config()?;
-    let result = Channel::pair(socket, &active, side)
-        .context("authenticating the encrypted session")
-        .and_then(|(mut channel, session)| {
-            sync::sync(
-                &mut channel,
-                &mut active,
-                store,
-                tree,
-                side,
-                session,
-                reporter,
-            )
-        });
-    *config = if result.is_ok() {
-        active
-    } else {
-        store.config()?
-    };
-    result
+const TICK: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+
+pub struct Options {
+    /// The TCP port to listen on. By default 43174, or any free one.
+    pub port: Option<u16>,
+    /// A device to try before the ones discovered.
+    pub connect: Option<SocketAddrV4>,
+    /// The pause between the rounds a joined device starts.
+    pub interval: Duration,
+    /// End after one round. With `connect`, call only that address.
+    pub once: bool,
 }
 
-fn listen(port: Option<u16>, reporter: Reporter) -> Result<TcpListener> {
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            port: None,
+            connect: None,
+            interval: Duration::from_secs(5),
+            once: false,
+        }
+    }
+}
+
+fn listen(port: Option<u16>) -> io::Result<TcpListener> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.unwrap_or(DEFAULT_PORT)))
         .or_else(|e| {
-            // Discovery advertises the actual port when local profiles share a LAN address.
+            // Beacons carry the actual port when local profiles share a LAN address.
             if port.is_none() && e.kind() == io::ErrorKind::AddrInUse {
                 TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
             } else {
                 Err(e)
             }
         })?;
-    reporter.emit(Event::Listening {
-        port: listener.local_addr()?.port(),
-    });
+    listener.set_nonblocking(true)?;
     Ok(listener)
 }
 
-pub fn run(
-    store: &Store,
-    mut config: Config,
-    port: Option<u16>,
-    connect: Option<SocketAddrV4>,
-    interval: Duration,
-    once: bool,
-    reporter: Reporter,
-) -> Result<usize> {
-    let tree = Tree::open(&config.root, config.folder_id)?;
-    let creator = config.role == ProfileRole::Creator;
-    let id = config.identity();
-    let invitation_cipher =
-        |pair: &Pairing| XChaCha20Poly1305::new(&key(&pair.secret, b"lan discovery").into());
-    let completed = |conflicts| {
-        reporter.emit(Event::RoundCompleted { conflicts });
-        conflicts
+/// Syncs with the other devices until `control` stops it, or for one round
+/// with `once`. Returns the unresolved conflicts of that round.
+pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> {
+    let mut config = store.config()?;
+    ensure!(
+        config.role == Role::Joined || options.connect.is_none(),
+        "use --connect on a joined device"
+    );
+    let tree = Tree::open(&config.root, config.folder_id, control)?;
+    if config.role == Role::Creator && config.membership.is_none() {
+        store.checkpoint(&Manifest::new())?;
+        config.membership = Some(config.enroll(&config.identity())?);
+        config.generation = tree.generation;
+        store.save_config(&config)?;
+    }
+    let round = |socket, side| {
+        let conflicts = sync(socket, side, store, &tree, control)?;
+        control.emit(Event::RoundCompleted { conflicts });
+        anyhow::Ok(conflicts)
     };
-    if creator {
-        ensure!(connect.is_none(), "use --connect on a joining device");
-        if config.membership.is_none() {
-            store.group_history().checkpoint(&Manifest::new())?;
-            config.membership = Some(config.enroll(&id)?);
-            config.group_generation = tree.generation;
-            store.save_config(&config)?;
-        }
-        let listener = listen(port, reporter)?;
-        let port = listener.local_addr()?.port();
-        if let Err(e) = advertise(
-            config.pairings().map(invitation_cipher).collect(),
-            port.to_be_bytes().to_vec(),
-        ) {
-            eprintln!("Discovery unavailable ({e:#}); peers can use --connect.");
-        }
-        for socket in listener.incoming() {
-            match round(
-                socket?,
-                store,
-                &tree,
-                &mut config,
-                ConnectionSide::Responder,
-                reporter,
-            ) {
-                Ok(count) => {
-                    completed(count);
-                    if once {
-                        return Ok(count);
-                    }
-                }
-                Err(e) => reporter.emit(Event::SessionEnded {
-                    reason: format!("{e:#}"),
-                }),
-            }
-        }
-        return Ok(0);
+    let call = |address: SocketAddr| {
+        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+        round(socket, Side::Initiator)
+    };
+    if let Some(address) = options.connect.filter(|_| options.once) {
+        return call(address.into());
     }
 
-    let dial = |addr, config: &mut Config| {
-        let socket = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-        round(
-            socket,
-            store,
-            &tree,
-            config,
-            ConnectionSide::Initiator,
-            reporter,
-        )
-    };
-    let direct = connect.map(SocketAddr::V4);
-    if let Some(addr) = direct.filter(|_| once) {
-        return dial(addr, &mut config).map(completed);
-    }
-    let listener = listen(port, reporter)?;
-    listener.set_nonblocking(true)?;
+    let listener = listen(options.port).context("opening the sync port")?;
     let port = listener.local_addr()?.port();
-    let discovery = match discovery_socket() {
-        Ok(socket) => Some(socket),
-        Err(e) if direct.is_some() => {
-            eprintln!("Discovery unavailable: {e:#}");
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    let invitation = invitation_cipher(&config.primary);
-    let mut group = None;
-    let mut neighbors = Neighbors::default();
-    let start = Instant::now();
+    control.emit(Event::Listening { port });
+    let id = config.identity();
+    let preferred = options.connect.or(config.address).map(SocketAddr::V4);
+    let mut discovery = Discovery::open(config.role, preferred.is_some(), control)?;
+    let started = Instant::now();
+    let mut next_call = started;
     let mut retry_after = BTreeMap::new();
     let mut last_error = None;
-    let mut next_round = start;
-    loop {
-        if group.is_none()
-            && let Some(member) = &config.membership
-        {
-            let cipher =
-                XChaCha20Poly1305::new(&key(&member.discovery_key, b"group beacons").into());
-            let mut payload = port.to_be_bytes().to_vec();
-            payload.extend(id);
-            if let Err(e) = advertise(vec![cipher.clone()], payload) {
-                eprintln!("Discovery advertisement unavailable: {e:#}");
-            }
-            group = Some(cipher);
-        }
-        if let Some(socket) = &discovery {
-            neighbors.refresh(socket, &invitation, group.as_ref(), id)?;
-        }
+    while !control.stopped() {
+        discovery.poll(&config, port, control)?;
         match listener.accept() {
-            Ok((socket, _)) => match round(
-                socket,
-                store,
-                &tree,
-                &mut config,
-                ConnectionSide::Responder,
-                reporter,
-            ) {
-                Ok(count) => {
-                    completed(count);
-                    if once {
-                        return Ok(count);
-                    }
+            Ok((socket, _)) => {
+                match round(socket, Side::Responder) {
+                    Ok(conflicts) if options.once => return Ok(conflicts),
+                    Ok(_) => (),
+                    Err(e) => control.emit(Event::SessionEnded {
+                        reason: format!("{e:#}"),
+                    }),
                 }
-                Err(e) => reporter.emit(Event::SessionEnded {
-                    reason: format!("{e:#}"),
-                }),
-            },
+                config = store.config()?;
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) => return Err(e.into()),
         }
-        let now = Instant::now();
-        if now >= next_round {
+        // The creator only answers calls.
+        if config.role == Role::Joined {
+            let now = Instant::now();
             retry_after.retain(|_, expiry| *expiry > now);
-            let available = |addr: &SocketAddr| !retry_after.contains_key(addr);
-            let target = direct
-                .filter(available)
-                .or_else(|| neighbors.elected(id, available));
-            if let Some(address) = target {
-                match dial(address, &mut config) {
-                    Ok(count) => {
-                        completed(count);
-                        if once {
-                            return Ok(count);
-                        }
-                        next_round = Instant::now() + interval;
-                    }
+            let available = |address: &SocketAddr| !retry_after.contains_key(address);
+            if now >= next_call
+                && let Some(address) = preferred
+                    .filter(available)
+                    .or_else(|| discovery.elect(id, available))
+            {
+                match call(address) {
+                    Ok(conflicts) if options.once => return Ok(conflicts),
+                    Ok(_) => next_call = Instant::now() + options.interval,
                     Err(e) => {
-                        reporter.emit(Event::RetryScheduled {
+                        control.emit(Event::RetryScheduled {
                             address: address.to_string(),
                             reason: format!("{e:#}"),
                         });
@@ -220,13 +135,16 @@ pub fn run(
                         retry_after.insert(address, Instant::now() + BEACON_TTL);
                     }
                 }
+                config = store.config()?;
+            }
+            if options.once && started.elapsed() >= Duration::from_secs(10) {
+                return Err(last_error.unwrap_or_else(|| {
+                    anyhow!("no paired device discovered; check Wi-Fi or use --connect")
+                }));
             }
         }
-        if once && start.elapsed() >= Duration::from_secs(10) {
-            return Err(last_error.unwrap_or_else(|| {
-                anyhow::anyhow!("no paired device discovered; check Wi-Fi or use --connect IP:PORT")
-            }));
-        }
-        thread::sleep(Duration::from_millis(100));
+        // Wake for a call, a beacon that is due or a stop.
+        let _ = poll(&mut [PollFd::new(&listener, PollFlags::IN)], Some(&TICK));
     }
+    Ok(0)
 }

@@ -1,5 +1,5 @@
 //! Reserve the same sibling names on both peers before any transfer.
-use super::plan::{decide, pairs, Action};
+use super::plan::{Action, decide, pairs};
 use crate::model::{Entry, Manifest};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,11 +39,10 @@ fn sibling(path: &str, hash: &str, attempt: usize) -> Option<String> {
 pub(super) fn reserve(
     local: &Manifest,
     remote: &Manifest,
-    missing: &Entry,
     mut available: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Copies> {
     let mut copies = Copies::default();
-    for (path, here, there) in pairs(local, remote, missing) {
+    for (path, here, there) in pairs(local, remote) {
         let (Some(a), Some(b)) = (&here.hash, &there.hash) else {
             continue;
         };
@@ -94,7 +93,7 @@ pub(super) fn reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{files::check_path, model::Clock};
+    use crate::{files::check_path, model::entry};
 
     #[test]
     fn sibling_names_fit_utf8_paths_and_keep_extensions() {
@@ -123,31 +122,13 @@ mod tests {
         let mut b = Manifest::new();
         let hash = "b".repeat(64);
         for name in [&first, &second] {
-            a.insert(
-                name.clone(),
-                Entry {
-                    hash: Some("a".repeat(64)),
-                    clock: Clock::Pair([1, 0]),
-                },
-            );
-            b.insert(
-                name.clone(),
-                Entry {
-                    hash: Some(hash.clone()),
-                    clock: Clock::Pair([0, 1]),
-                },
-            );
+            a.insert(name.clone(), entry(&[("a", 1)], Some(&"a".repeat(64))));
+            b.insert(name.clone(), entry(&[("b", 1)], Some(&hash)));
         }
         let deleted = sibling(&first, &hash, 1).unwrap();
-        a.insert(
-            deleted.clone(),
-            Entry {
-                hash: None,
-                clock: Clock::Pair([1, 0]),
-            },
-        );
+        a.insert(deleted.clone(), entry(&[("a", 1)], None));
         for (local, remote) in [(&a, &b), (&b, &a)] {
-            let copies = reserve(local, remote, &Entry::default(), |_| Ok(true))?;
+            let copies = reserve(local, remote, |_| Ok(true))?;
             assert_eq!(copies.additional, 2);
             assert!(!copies.reserved.contains(&deleted));
             assert_eq!(

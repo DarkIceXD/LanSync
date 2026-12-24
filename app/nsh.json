@@ -1,18 +1,47 @@
 {
   "name": "LANSync",
   "id": "net.lansync.app",
-  "version": "0.6.0",
-  "build": 13,
-  "appearance": "system",
+  "version": "0.7.0",
+  "build": 14,
+  "nsh": "=0.11.0",
+  "icon": "assets/icon.svg",
   "theme": "assets/theme.json",
-  "icon": "assets/mark.png",
   "rust": ".",
   "root": "App",
+  "singleInstance": true,
   "capabilities": {
     "application": true,
-    "host": ["android"],
     "windows": { "kinds": ["normal", "dialog"] },
     "clipboard": true,
     "statusBar": true
+  },
+  "android": {
+    "targetSdk": 34,
+    "allowBackup": false,
+    "launchScreen": { "background": { "light": "#f4f6f2", "dark": "#101b18" } },
+    "libraries": ["build/android.jar"],
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "CHANGE_WIFI_MULTICAST_STATE",
+      "FOREGROUND_SERVICE",
+      "FOREGROUND_SERVICE_DATA_SYNC",
+      "MANAGE_EXTERNAL_STORAGE",
+      "POST_NOTIFICATIONS",
+      "WAKE_LOCK"
+    ],
+    "application": [
+      "<service android:name=\"net.lansync.app.SyncService\" android:exported=\"false\" android:foregroundServiceType=\"dataSync\"/>",
+      "<provider android:name=\"net.lansync.app.SyncDocuments\" android:authorities=\"net.lansync.app.documents\" android:permission=\"android.permission.MANAGE_DOCUMENTS\" android:exported=\"true\" android:grantUriPermissions=\"true\"><intent-filter><action android:name=\"android.content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
+    ]
+  },
+  "linux": { "assets": ["build/THIRD-PARTY.txt"] },
+  "store": {
+    "locales": {
+      "en-US": {
+        "subtitle": "Keep a folder in sync with paired devices on your local network",
+        "description": "Pair devices and sync folders in both directions over encrypted local connections."
+      }
+    },
+    "linux": { "categories": ["Utility", "FileTools", "Network"] }
   }
 }

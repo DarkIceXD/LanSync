@@ -1,4 +1,5 @@
 """Sync between independent CLI processes. Set LANSYNC_BIN to the executable under test."""
+import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -74,56 +75,53 @@ class SyncTests(unittest.TestCase):
         with self.server() as port:
             self.assertIn("another process is syncing this folder", self.sync(port, status=1).stderr)
 
-    def test_gui_profile_and_reconfiguration(self):
-        self.assertIsNone(json.loads(self.cli("host", "profile").stdout))
+    def pairings(self, side):
+        """Return the unused invitations and the number of paired devices."""
+        config = json.loads((self.base / f"{side}-state/config.json").read_bytes())
+        pairs = [config, *config["additional"]]
+        codes = [base64.b32encode(bytes(pair["secret"])).decode().rstrip("=")
+                 for pair in pairs if pair["peer"] is None]
+        return codes, len(pairs) - len(codes)
+
+    def test_unpairing_and_reconfiguration(self):
         code = self.configure()
-        self.assertIsNone(json.loads(self.cli("host", "profile").stdout)["invitation"])
-        pending = json.loads(self.cli("host", "profile", "--invitation").stdout)
-        self.assertEqual(pending["invitation"], code.strip())
-        self.assertEqual(set(pending), {"invitation", "paired", "role", "folder"})
+        self.assertEqual(self.pairings("host"), ([code.strip().replace("-", "")], 0))
+        self.cli("host", "invite", self.host, status=1)
         (self.host / "preserved").write_text("data")
         with self.server() as port:
             self.sync(port)
-            active = json.loads(self.cli("host", "profile", "--invitation").stdout)
-            self.assertTrue(active["paired"])
-            self.assertIsNone(active["invitation"])
+            self.assertEqual(self.pairings("host"), ([], 1))
             self.cli("host", "unpair", status=1)
         self.cli("host", "unpair")
-        self.assertIsNone(json.loads(self.cli("host", "profile").stdout))
+        self.assertEqual([file.name for file in (self.base / "host-state").iterdir()], ["lock"])
+        self.cli("host", "run", "--once", status=1)
         self.assertEqual((self.host / "preserved").read_text(), "data")
         self.assertNotEqual(self.cli("host", "invite", self.host).stdout, code)
 
-    def test_versioned_events_follow_durable_pairing_and_transfer(self):
+    def test_messages_follow_durable_pairing_and_transfer(self):
         code = self.configure()
         (self.host / "notes").write_text("first")
         with self.server() as port:
-            def events(status):
-                result = self.cli("guest", "run", "--once", "--events=jsonl",
-                                  "--connect", f"127.0.0.1:{port}", status=status)
-                self.assertNotIn(code.strip(), result.stdout)
-                rows = [json.loads(row) for row in result.stdout.splitlines()]
-                self.assertTrue(all(row["version"] == 1 for row in rows))
-                return rows
+            def messages():
+                result = self.cli("guest", "run", "--once", "--report",
+                                  "--connect", f"127.0.0.1:{port}")
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn(code.strip(), result.stderr)
+                return result.stderr.splitlines()
 
-            first = events(0)
-            self.assertEqual([row["event"] for row in first],
-                             ["peer_pinned", "received", "round_completed"])
-            self.assertEqual(first[1]["path"], "notes")
-            self.assertEqual(first[-1]["conflicts"], 0)
+            paired, received, completed = messages()
+            self.assertRegex(paired, "^Paired with device [0-9a-f]{16}[.]$")
+            self.assertEqual([received, completed], ['Received "notes".', "Sync complete."])
             (self.host / "notes").write_text("second")
             (self.guest / "notes").write_text("third")
-            conflict = events(0)
-            self.assertEqual([row["event"] for row in conflict],
-                             ["received", "conflict_resolved", "round_completed"])
-            self.assertEqual(conflict[1]["path"], "notes")
-            self.assertEqual(set(kept_versions("notes", "second", "third")),
-                             {"notes", conflict[1]["copy"]})
-            self.assertEqual(conflict[-1]["conflicts"], 0)
+            _, copy = kept_versions("notes", "second", "third")
+            self.assertEqual(messages()[1:], [
+                f'Kept both versions of "notes". Saved the other edit as "{copy}".', "Sync complete."])
             (self.host / "notes").unlink()
             (self.guest / "notes").write_text("another edit")
-            restored = events(0)
-            self.assertEqual(restored[0]["event"], "conflict_resolved")
-            self.assertIsNone(restored[0]["copy"])
+            self.assertEqual(messages(), [
+                'Restored "notes" because it was edited on one device and deleted on another.',
+                "Sync complete."])
             self.assertEqual((self.host / "notes").read_text(), "another edit")
 
     @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale history test")
@@ -410,14 +408,12 @@ class SyncTests(unittest.TestCase):
         self.cli("tablet", "add-device", status=1)
         self.assertNotEqual(first, second)
         self.assertEqual(self.cli("host", "add-device").stdout, second)
-        self.assertIsNone(json.loads(self.cli("host", "profile").stdout)["invitation"])
         self.cli("stranger", "join", self.base / "stranger", code=first)
         (self.host / "private").write_text("shared")
         with self.server() as port:
             self.sync(port, status=1, side="stranger")
             self.sync(port, side="guest")
-            profile = json.loads(self.cli("host", "profile", "--invitation").stdout)
-            self.assertEqual(profile["invitation"], second.strip())
+            self.assertEqual(self.pairings("host"), ([second.strip().replace("-", "")], 1))
             self.sync(port, side="tablet")
         third = self.add_guest("laptop")
         self.assertNotIn(third, (first, second))
@@ -428,9 +424,7 @@ class SyncTests(unittest.TestCase):
                 futures = [pool.submit(self.cli, name, "run", "--once") for name in ("tablet", "laptop")]
                 for future in futures:
                     future.result()
-            profile = json.loads(self.cli("host", "profile", "--invitation", "--peer-count").stdout)
-            self.assertEqual(profile["peer_count"], 3)
-            self.assertIsNone(profile["invitation"])
+            self.assertEqual(self.pairings("host"), ([], 3))
         for name in ("guest", "tablet", "laptop"):
             self.assertEqual((self.base / name / "private").read_text(), "shared")
         for name in ("stranger", "duplicate"):
@@ -642,24 +636,23 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((self.host / "later").read_text(), "pending")
         self.assertFalse(journal.exists())
 
-    def test_lost_enrollment_acknowledgment_rejoins_with_group_history(self):
+    def test_pairing_survives_a_link_lost_before_or_after_the_membership_arrives(self):
         self.configure()
-        (self.host / "entry").write_text("before enrollment")
-        dropped = False
+        (self.host / "entry").write_text("from host")
 
-        def lose_ack(to_host, _):
-            nonlocal dropped
-            if to_host and "membership" in json.loads((self.base / "guest-state/config.json").read_bytes()):
-                dropped = True
-                return True
-            return False
+        def stored(side, field):
+            return json.loads((self.base / f"{side}-state/config.json").read_bytes())[field]
 
         with self.server() as port:
-            self.intercept(port, lose_ack, status=0)
-        self.assertTrue(dropped)
-        (self.guest / "entry").unlink()
-        with self.server() as port:
+            self.intercept(port, lambda to_host, _: not to_host and stored("host", "peer"))
+            self.assertIsNone(stored("guest", "peer"))
+            self.intercept(port, lambda to_host, _: to_host and stored("guest", "membership"))
+            self.assertFalse((self.guest / "entry").exists())
             self.sync(port)
+            self.assertEqual((self.guest / "entry").read_text(), "from host")
+            (self.guest / "entry").unlink()
+            self.sync(port)
+            self.assertEqual(self.pairings("host"), ([], 1))
         self.assertFalse((self.host / "entry").exists())
 
     def test_lost_receipt_retains_source_and_retries(self):
@@ -745,7 +738,7 @@ class SyncTests(unittest.TestCase):
         self.configure()
         (self.host / "photos").mkdir()
         (self.host / "photos/one").write_text("one")
-        # Pausing sends SIGTERM, which can land before the marker is written.
+        # A process can end before the marker is written.
         for owner in (None, b"", b"lansync-dir-v1\nhalf"):
             work = self.guest / "photos/.lansync-work"
             work.mkdir(parents=True)

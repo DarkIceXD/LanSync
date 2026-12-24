@@ -1,4 +1,4 @@
 target/
 /app/.nsh/
-/.tools/
+/app/build/
 /dist/

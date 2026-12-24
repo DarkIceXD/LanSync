@@ -1,11 +1,15 @@
 //! All peer paths are resolved one component at a time below an open directory.
 //! A displaced file stays recoverable until its replacement is durable.
-use crate::model::{valid_hash, MAX_PATHS};
-use anyhow::{bail, ensure, Context, Result};
+use crate::{
+    control::{Control, Event},
+    model::{MAX_PATHS, valid_hash},
+};
+use anyhow::{Context, Result, bail, ensure};
 use data_encoding::HEXLOWER;
 use rand::random;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
+use rustix::path::Arg;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
@@ -13,7 +17,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
-    os::fd::OwnedFd,
+    os::fd::{AsFd, OwnedFd},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     time::{Duration, Instant},
@@ -86,11 +90,12 @@ fn revision(file: &File) -> io::Result<Revision> {
     let m = file.metadata()?;
     Ok((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
 }
-fn hash_file(mut file: &File) -> Result<String> {
+fn hash_file(mut file: &File, control: &Control) -> Result<String> {
     let before = revision(file)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
     loop {
+        control.check()?;
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -122,21 +127,49 @@ impl Observed {
     }
 }
 
-fn move_new(from: &File, old: &str, to: &File, new: &str) -> rustix::io::Result<()> {
-    at::renameat_with(from, old, to, new, RenameFlags::NOREPLACE)
+// Moves a file or folder, but never over an existing one.
+fn move_new(
+    from: impl AsFd,
+    old: impl Arg + Copy,
+    to: impl AsFd,
+    new: impl Arg + Copy,
+) -> rustix::io::Result<()> {
+    match at::renameat_with(&from, old, &to, new, RenameFlags::NOREPLACE) {
+        #[cfg(target_os = "android")]
+        Err(Errno::INVAL) => move_checked(from, old, to, new),
+        result => result,
+    }
+}
+
+// Android's shared storage offers neither NOREPLACE nor hard links. Looking
+// first leaves a short gap in which another app could create the same name.
+#[cfg(any(target_os = "android", test))]
+fn move_checked(
+    from: impl AsFd,
+    old: impl Arg + Copy,
+    to: impl AsFd,
+    new: impl Arg + Copy,
+) -> rustix::io::Result<()> {
+    match at::statat(&to, new, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(Errno::EXIST),
+        Err(Errno::NOENT) => at::renameat(from, old, to, new),
+        Err(e) => Err(e),
+    }
 }
 fn remove(dir: &File, name: &str) -> Result<()> {
     at::unlinkat(dir, name, AtFlags::empty())?;
     dir.sync_all()?;
     Ok(())
 }
-fn restore(saved: &File, parent: &File, name: &str) -> Result<()> {
+fn restore(saved: &File, parent: &File, name: &str, control: &Control) -> Result<()> {
     match move_new(saved, name, parent, name) {
         Ok(()) => (),
         Err(Errno::EXIST) => {
             let recovered = format!("lansync-recovered-{:032x}", random::<u128>());
             move_new(saved, name, parent, &recovered)?;
-            eprintln!("Preserved a displaced copy of {name:?} as {recovered:?}.");
+            control.emit(Event::Warning(format!(
+                "Preserved a displaced copy of {name:?} as {recovered:?}."
+            )));
         }
         Err(e) => return Err(e.into()),
     }
@@ -144,11 +177,11 @@ fn restore(saved: &File, parent: &File, name: &str) -> Result<()> {
     saved.sync_all()?;
     Ok(())
 }
-fn recover(parent: &File, work: &File) -> Result<()> {
+fn recover(parent: &File, work: &File, control: &Control) -> Result<()> {
     match dir_at(work, "saved", false) {
         Ok(saved) => {
             for name in names(&saved)? {
-                restore(&saved, parent, &name)?;
+                restore(&saved, parent, &name, control)?;
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -254,7 +287,7 @@ fn android_folder_lock(
     file_lock: rustix::io::Result<OwnedFd>,
     id: [u8; 16],
 ) -> rustix::io::Result<OwnedFd> {
-    use rustix::net::{bind, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, socket_with};
 
     match file_lock {
         Err(Errno::NOSYS | Errno::OPNOTSUPP) => (),
@@ -275,7 +308,8 @@ fn android_folder_lock(
     Ok(socket)
 }
 
-pub struct Tree {
+pub struct Tree<'a> {
+    control: &'a Control,
     dir: File,
     _lock: OwnedFd,
     id: [u8; 16],
@@ -306,13 +340,7 @@ fn recreate_root(path: &Path, id: [u8; 16]) -> Result<File> {
     generation.write_all(&random::<[u8; 16]>())?;
     generation.sync_all()?;
     work.sync_all()?;
-    match at::renameat_with(
-        at::CWD,
-        staged.path(),
-        at::CWD,
-        path,
-        RenameFlags::NOREPLACE,
-    ) {
+    match move_new(at::CWD, staged.path(), at::CWD, path) {
         Ok(()) => {
             let _ = staged.keep();
             open_root(parent)?.sync_all()?;
@@ -323,13 +351,13 @@ fn recreate_root(path: &Path, id: [u8; 16]) -> Result<File> {
     }
 }
 
-impl Tree {
+impl<'a> Tree<'a> {
     pub fn register(path: &Path) -> Result<[u8; 16]> {
         Ok(work_dir(&File::open(path)?, None, true)?
             .context("missing work directory")?
             .1)
     }
-    pub fn open(path: &Path, id: [u8; 16]) -> Result<Self> {
+    pub fn open(path: &Path, id: [u8; 16], control: &'a Control) -> Result<Self> {
         let dir = match open_root(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => recreate_root(path, id)
                 .with_context(|| format!("creating sync folder {}", path.display()))?,
@@ -362,6 +390,7 @@ impl Tree {
             Err(e) => return Err(e.into()),
         };
         Ok(Self {
+            control,
             dir,
             _lock: lock,
             id,
@@ -370,7 +399,7 @@ impl Tree {
         })
     }
 
-    fn parent<'a>(&self, path: &'a str, create: bool) -> Result<(File, &'a str)> {
+    fn parent<'p>(&self, path: &'p str, create: bool) -> Result<(File, &'p str)> {
         check_path(path)?;
         let mut dir = self.dir.try_clone()?;
         let mut parts = path.split('/').peekable();
@@ -398,7 +427,7 @@ impl Tree {
 
     pub fn verify(&self, path: &str, hash: &str) -> Result<()> {
         ensure!(
-            hash_file(&self.read(path)?)? == hash,
+            hash_file(&self.read(path)?, self.control)? == hash,
             "file {path:?} changed during sync"
         );
         Ok(())
@@ -434,7 +463,7 @@ impl Tree {
             return Ok(known.hash.clone());
         }
         let since = known.map_or(now, |o| o.since);
-        let hash = hash_file(file)?;
+        let hash = hash_file(file, self.control)?;
         ensure!(
             self::revision(file)? == revision,
             "file changed while hashing"
@@ -457,6 +486,7 @@ impl Tree {
         let mut files = BTreeMap::new();
         let mut directories = vec![String::new()];
         while let Some(prefix) = directories.pop() {
+            self.control.check()?;
             let dir = if prefix.is_empty() {
                 self.dir.try_clone()?
             } else {
@@ -466,7 +496,7 @@ impl Tree {
             let work = work_dir(&dir, Some(self.id), false)
                 .with_context(|| format!("checking folder {prefix:?}"))?;
             if let Some((work, _)) = &work {
-                recover(&dir, work)?;
+                recover(&dir, work, self.control)?;
             } else {
                 ensure!(
                     !prefix.is_empty(),
@@ -508,7 +538,7 @@ impl Tree {
             .retain(|path, _| files.contains_key(path));
         Ok((files, bytes))
     }
-    pub fn incoming(&self, path: &str) -> Result<Incoming> {
+    pub fn incoming(&self, path: &str) -> Result<Incoming<'a>> {
         let (parent, name) = self.parent(path, true)?;
         let (work, _) =
             work_dir(&parent, Some(self.id), true)?.context("missing work directory")?;
@@ -520,6 +550,7 @@ impl Tree {
         )?
         .into();
         Ok(Incoming {
+            control: self.control,
             parent,
             work,
             name: name.to_owned(),
@@ -530,14 +561,20 @@ impl Tree {
         let (parent, name) = self.parent(path, false)?;
         let (work, _) =
             work_dir(&parent, Some(self.id), true)?.context("missing work directory")?;
-        let saved = claim(&parent, &work, name, hash)?;
+        let saved = claim(&parent, &work, name, hash, self.control)?;
         remove(&saved, name)
     }
 }
 
 // Capture by rename first, then check the bytes of the exact file being retired.
 // An editor replacing the pathname during this step keeps its new file.
-fn claim(parent: &File, work: &File, name: &str, expected: &str) -> Result<File> {
+fn claim(
+    parent: &File,
+    work: &File,
+    name: &str,
+    expected: &str,
+    control: &Control,
+) -> Result<File> {
     ensure!(valid_hash(expected), "invalid expected digest");
     let saved = dir_at(work, "saved", true)?;
     move_new(parent, name, &saved, name)?;
@@ -545,23 +582,24 @@ fn claim(parent: &File, work: &File, name: &str, expected: &str) -> Result<File>
     parent.sync_all()?;
     let checked = regular(&saved, name)
         .map_err(anyhow::Error::from)
-        .and_then(|f| hash_file(&f));
+        .and_then(|f| hash_file(&f, control));
     match checked {
         Ok(hash) if hash == expected => Ok(saved),
         result => {
-            restore(&saved, parent, name)?;
+            restore(&saved, parent, name, control)?;
             result?;
             bail!("local file {name:?} changed during transfer; kept the new contents")
         }
     }
 }
-pub struct Incoming {
+pub struct Incoming<'a> {
+    control: &'a Control,
     parent: File,
     work: File,
     name: String,
     pub file: File,
 }
-impl Incoming {
+impl Incoming<'_> {
     pub fn commit(self, previous: Option<&str>, preserve_as: Option<&str>) -> Result<()> {
         if let Some(name) = preserve_as {
             check_path(name)?;
@@ -572,11 +610,11 @@ impl Incoming {
         }
         self.file.sync_all()?;
         let saved = previous
-            .map(|h| claim(&self.parent, &self.work, &self.name, h))
+            .map(|h| claim(&self.parent, &self.work, &self.name, h, self.control))
             .transpose()?;
         if let Err(e) = move_new(&self.work, "incoming", &self.parent, &self.name) {
             if let Some(saved) = saved {
-                restore(&saved, &self.parent, &self.name)?;
+                restore(&saved, &self.parent, &self.name, self.control)?;
             }
             let blocked = at::statat(&self.parent, &*self.name, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory);
@@ -629,6 +667,23 @@ mod tests {
     }
 
     #[test]
+    fn moving_without_kernel_support_never_replaces_a_name() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let dir = File::open(base.path())?;
+        for name in ["new", "taken"] {
+            fs::write(base.path().join(name), name)?;
+        }
+        std::os::unix::fs::symlink("nowhere", base.path().join("link"))?;
+        for used in ["taken", "link"] {
+            assert_eq!(move_checked(&dir, "new", &dir, used), Err(Errno::EXIST));
+        }
+        move_checked(&dir, "new", &dir, "free")?;
+        assert_eq!(fs::read(base.path().join("free"))?, b"new");
+        assert_eq!(fs::read(base.path().join("taken"))?, b"taken");
+        Ok(())
+    }
+
+    #[test]
     fn rejects_escaping_and_reserved_paths() {
         for path in [
             "",
@@ -650,7 +705,8 @@ mod tests {
     fn idle_scans_reuse_settled_digests_until_a_file_changes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let id = Tree::register(root.path())?;
-        let tree = Tree::open(root.path(), id)?;
+        let control = Control::new(|_| ());
+        let tree = Tree::open(root.path(), id, &control)?;
         fs::write(root.path().join("item"), "original")?;
         let (first, bytes) = tree.scan()?;
         assert_eq!(bytes, 8);
@@ -682,7 +738,8 @@ mod tests {
     fn folders_left_empty_can_be_deleted_normally() -> Result<()> {
         let root = tempfile::tempdir()?;
         let id = Tree::register(root.path())?;
-        let tree = Tree::open(root.path(), id)?;
+        let control = Control::new(|_| ());
+        let tree = Tree::open(root.path(), id, &control)?;
         let mut incoming = tree.incoming("album/photo")?;
         incoming.file.write_all(b"data")?;
         incoming.commit(None, None)?;
@@ -697,22 +754,42 @@ mod tests {
 
     #[test]
     fn recovery_preserves_both_displaced_and_new_files() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("lansync-recovery-{:032x}", random::<u128>()));
-        fs::create_dir(&root)?;
-        let id = Tree::register(&root)?;
-        let tree = Tree::open(&root, id)?;
-        fs::write(root.join("item"), "original")?;
-        let hash = hash_file(&tree.read("item")?)?;
+        let root = tempfile::tempdir()?;
+        let item = root.path().join("item");
+        let id = Tree::register(root.path())?;
+        let warnings = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let counter = warnings.clone();
+        let control = Control::new(move |_| *counter.lock().unwrap() += 1);
+        let tree = Tree::open(root.path(), id, &control)?;
+        fs::write(&item, "original")?;
+        let hash = hash_file(&tree.read("item")?, &control)?;
         let (work, _) = work_dir(&tree.dir, Some(id), false)?.unwrap();
-        let _saved = claim(&tree.dir, &work, "item", &hash)?;
+        let _saved = claim(&tree.dir, &work, "item", &hash, &control)?;
         // Model a process stopping after capture, then an editor reusing the name.
-        fs::write(root.join("item"), "new")?;
+        fs::write(&item, "new")?;
         let (files, _) = tree.scan()?;
-        assert_eq!(fs::read(root.join("item"))?, b"new");
-        assert!(files
-            .iter()
-            .any(|(p, h)| p.starts_with("lansync-recovered-") && h == &hash));
-        fs::remove_dir_all(root)?;
+        assert_eq!(fs::read(&item)?, b"new");
+        assert!(
+            files
+                .iter()
+                .any(|(p, h)| p.starts_with("lansync-recovered-") && h == &hash)
+        );
+        assert_eq!(*warnings.lock().unwrap(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_puts_a_captured_file_back() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Tree::register(root.path())?;
+        let control = Control::new(|_| ());
+        let tree = Tree::open(root.path(), id, &control)?;
+        fs::write(root.path().join("item"), "original")?;
+        let (files, _) = tree.scan()?;
+        control.stop();
+        assert!(tree.scan().is_err());
+        assert!(tree.discard("item", &files["item"]).is_err());
+        assert_eq!(fs::read(root.path().join("item"))?, b"original");
         Ok(())
     }
 }
