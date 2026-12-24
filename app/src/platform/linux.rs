@@ -14,6 +14,10 @@ pub fn state() -> Result<PathBuf> {
     lansync::default_state()
 }
 
+pub fn device_name() -> String {
+    lansync::host_name()
+}
+
 pub fn default_folder() -> PathBuf {
     PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("Sync")
 }

@@ -15,8 +15,17 @@ pub enum Event {
     Listening {
         port: u16,
     },
+    /// This device joined a group, or let another one join.
     Paired {
-        device: String,
+        name: String,
+    },
+    /// Another device let this one join.
+    DeviceAdded {
+        name: String,
+    },
+    /// Another device removed this one.
+    DeviceRemoved {
+        name: String,
     },
     RoundCompleted {
         conflicts: usize,
@@ -53,7 +62,9 @@ impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Listening { port } => write!(f, "Listening on TCP port {port}."),
-            Self::Paired { device } => write!(f, "Paired with device {device}."),
+            Self::Paired { name } => write!(f, "Paired with {name}."),
+            Self::DeviceAdded { name } => write!(f, "{name} joined through another device."),
+            Self::DeviceRemoved { name } => write!(f, "{name} was removed on another device."),
             Self::RoundCompleted { conflicts: 0 } => write!(f, "Sync complete."),
             Self::RoundCompleted { conflicts } => {
                 write!(f, "Sync complete. {conflicts} unresolved conflict(s).")

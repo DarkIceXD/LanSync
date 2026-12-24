@@ -51,8 +51,8 @@ pub struct Live {
     pub activity: VecDeque<String>,
     /// Why sync stopped by itself. Empty unless the status is `Failed`.
     pub failure: String,
-    /// Counts new pairings, each of which changes the profile during a run.
-    pub paired: u64,
+    /// Counts the devices that came and went, which changes the profile during a run.
+    pub device_changes: u64,
 }
 
 /// The engine words its errors for the end of a command line.
@@ -188,8 +188,10 @@ impl Session {
             Event::RetryScheduled { .. } | Event::SessionEnded { .. } => Status::Reconnecting,
             _ => live.status,
         };
-        if let Event::Paired { .. } = event {
-            live.paired += 1;
+        if let Event::Paired { .. } | Event::DeviceAdded { .. } | Event::DeviceRemoved { .. } =
+            event
+        {
+            live.device_changes += 1;
         }
         if !matches!(event, Event::RoundCompleted { .. } | Event::Progress(_)) {
             live.activity

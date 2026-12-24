@@ -18,7 +18,7 @@ pub(crate) fn button(
     style: ButtonStyle,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> impl ComponentBuilder {
     let fill = move || match style {
         ButtonStyle::Primary => theme().primary,
         ButtonStyle::Secondary => theme().secondary,

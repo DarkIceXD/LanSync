@@ -3,13 +3,12 @@ use crate::{
     control::{Control, Event},
     discovery::{BEACON_TTL, Discovery},
     files::Tree,
-    model::Manifest,
-    profile::{DEFAULT_PORT, Role},
+    profile::DEFAULT_PORT,
     store::Store,
     sync::sync,
     wire::Side,
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     collections::BTreeMap,
@@ -26,9 +25,9 @@ const TICK: Timespec = Timespec {
 pub struct Options {
     /// The TCP port to listen on. By default 43174, or any free one.
     pub port: Option<u16>,
-    /// A device to try before the ones discovered.
+    /// A device to call besides the ones discovered.
     pub connect: Option<SocketAddrV4>,
-    /// The pause between the rounds a joined device starts.
+    /// The pause between the rounds this device starts with another one.
     pub interval: Duration,
     /// End after one round. With `connect`, call only that address.
     pub once: bool,
@@ -62,29 +61,25 @@ fn listen(port: Option<u16>) -> io::Result<TcpListener> {
 /// Syncs with the other devices until `control` stops it, or for one round
 /// with `once`. Returns the unresolved conflicts of that round.
 pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> {
-    let mut config = store.config()?;
-    ensure!(
-        config.role == Role::Joined || options.connect.is_none(),
-        "use --connect on a joined device"
-    );
+    // Rounds change the config, for example once another device removed this one.
+    let current = || {
+        let config = store.config()?;
+        config.ensure_member()?;
+        anyhow::Ok(config)
+    };
+    let mut config = current()?;
     let tree = Tree::open(&config.root, config.folder_id, control)?;
-    if config.role == Role::Creator && config.membership.is_none() {
-        store.checkpoint(&Manifest::new())?;
-        config.membership = Some(config.enroll(&config.identity())?);
-        config.generation = tree.generation;
-        store.save_config(&config)?;
-    }
     let round = |socket, side| {
-        let conflicts = sync(socket, side, store, &tree, control)?;
+        let (device, conflicts) = sync(socket, side, store, &tree, control)?;
         control.emit(Event::RoundCompleted { conflicts });
-        anyhow::Ok(conflicts)
+        anyhow::Ok((device, conflicts))
     };
     let call = |address: SocketAddr| {
         let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
         round(socket, Side::Initiator)
     };
     if let Some(address) = options.connect.filter(|_| options.once) {
-        return call(address.into());
+        return Ok(call(address.into())?.1);
     }
 
     let listener = listen(options.port).context("opening the sync port")?;
@@ -92,56 +87,56 @@ pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> 
     control.emit(Event::Listening { port });
     let id = config.identity();
     let preferred = options.connect.or(config.address).map(SocketAddr::V4);
-    let mut discovery = Discovery::open(config.role, preferred.is_some(), control)?;
+    let reachable = preferred.is_some() || config.group.is_some();
+    let mut discovery = Discovery::open(reachable, control)?;
     let started = Instant::now();
-    let mut next_call = started;
-    let mut retry_after = BTreeMap::new();
+    // When to call an address again, and whether it answered the last time.
+    let mut calls: BTreeMap<SocketAddr, (Instant, bool)> = BTreeMap::new();
     let mut last_error = None;
     while !control.stopped() {
         discovery.poll(&config, port, control)?;
         match listener.accept() {
             Ok((socket, _)) => {
                 match round(socket, Side::Responder) {
-                    Ok(conflicts) if options.once => return Ok(conflicts),
-                    Ok(_) => (),
+                    Ok((_, conflicts)) if options.once => return Ok(conflicts),
+                    Ok((device, _)) => discovery.called_by(&device, Instant::now()),
                     Err(e) => control.emit(Event::SessionEnded {
                         reason: format!("{e:#}"),
                     }),
                 }
-                config = store.config()?;
+                config = current()?;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) => return Err(e.into()),
         }
-        // The creator only answers calls.
-        if config.role == Role::Joined {
-            let now = Instant::now();
-            retry_after.retain(|_, expiry| *expiry > now);
-            let available = |address: &SocketAddr| !retry_after.contains_key(address);
-            if now >= next_call
-                && let Some(address) = preferred
-                    .filter(available)
-                    .or_else(|| discovery.elect(id, available))
-            {
-                match call(address) {
-                    Ok(conflicts) if options.once => return Ok(conflicts),
-                    Ok(_) => next_call = Instant::now() + options.interval,
-                    Err(e) => {
-                        control.emit(Event::RetryScheduled {
-                            address: address.to_string(),
-                            reason: format!("{e:#}"),
-                        });
-                        last_error = Some(e);
-                        retry_after.insert(address, Instant::now() + BEACON_TTL);
-                    }
+        let now = Instant::now();
+        calls.retain(|_, (again, _)| *again > now);
+        let answers =
+            |address: &SocketAddr| calls.get(address).is_none_or(|(_, answered)| *answered);
+        let next = preferred
+            .into_iter()
+            .chain(discovery.elect(id, answers, now))
+            .find(|address| !calls.contains_key(address));
+        if let Some(address) = next {
+            let (pause, answered) = match call(address) {
+                Ok((_, conflicts)) if options.once => return Ok(conflicts),
+                Ok(_) => (options.interval, true),
+                Err(e) => {
+                    control.emit(Event::RetryScheduled {
+                        address: address.to_string(),
+                        reason: format!("{e:#}"),
+                    });
+                    last_error = Some(e);
+                    (BEACON_TTL, false)
                 }
-                config = store.config()?;
-            }
-            if options.once && started.elapsed() >= Duration::from_secs(10) {
-                return Err(last_error.unwrap_or_else(|| {
-                    anyhow!("no paired device discovered; check Wi-Fi or use --connect")
-                }));
-            }
+            };
+            calls.insert(address, (Instant::now() + pause, answered));
+            config = current()?;
+        }
+        if options.once && started.elapsed() >= Duration::from_secs(10) {
+            return Err(last_error.unwrap_or_else(|| {
+                anyhow!("no paired device discovered; check Wi-Fi or use --connect")
+            }));
         }
         // Wake for a call, a beacon that is due or a stop.
         let _ = poll(&mut [PollFd::new(&listener, PollFlags::IN)], Some(&TICK));

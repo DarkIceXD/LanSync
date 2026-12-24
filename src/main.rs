@@ -1,6 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use lansync::{Control, Event, Options, Store, default_state, parse_address, run};
+use lansync::{
+    Control, Event, Options, Profile, Store, default_state, host_name, parse_address, run,
+};
 use std::{
     io::{self, IsTerminal},
     net::SocketAddrV4,
@@ -25,11 +27,28 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Configure the first device and print a secret pairing code.
-    Invite { folder: PathBuf },
+    Invite {
+        folder: PathBuf,
+        /// What the other devices call this one (default: the host name).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Configure a joining device. Paste the pairing code at the prompt or via stdin.
-    Join { folder: PathBuf },
-    /// Print a pairing code for one more device. Run this on the first device while sync is stopped.
+    Join {
+        folder: PathBuf,
+        /// What the other devices call this one (default: the host name).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Print a pairing code for one more device. Run this on any paired device while sync is stopped.
     AddDevice,
+    /// List the ID and name of every device, starting with this one.
+    Devices,
+    /// Stop syncing with a device. Run this on any other device while sync is stopped.
+    RemoveDevice {
+        /// The device's ID as listed by `lansync devices`.
+        id: String,
+    },
     /// Forget this stopped device's pairing and sync history.
     Unpair,
     /// Sync with the available devices on the LAN.
@@ -37,10 +56,10 @@ enum Command {
         /// TCP listening port (default: 43174, or any free port if that is taken).
         #[arg(long)]
         port: Option<u16>,
-        /// Address a joined device tries first. With --once, use only this address.
+        /// Address to call besides the devices found on the LAN. With --once, use only this address.
         #[arg(long, value_name = "IP[:PORT]", value_parser = parse_address)]
         connect: Option<SocketAddrV4>,
-        /// Seconds between the rounds a joined device starts.
+        /// Seconds between the rounds this device starts with another one.
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=86400))]
         interval: u64,
         /// Exit after one sync round. Unresolved conflicts return exit status 2.
@@ -57,25 +76,39 @@ enum Command {
 
 fn app() -> Result<usize> {
     let cli = Cli::parse();
-    let store = Store::open(&cli.state.map_or_else(default_state, Ok)?)?;
+    let state = cli.state.map_or_else(default_state, Ok)?;
+    let store = || Store::open(&state);
     match cli.command {
-        Command::Invite { folder } => {
-            println!("{}", store.invite(&folder)?);
+        Command::Invite { folder, name } => {
+            println!(
+                "{}",
+                store()?.invite(&folder, &name.unwrap_or_else(host_name))?
+            );
             eprintln!(
                 "Share this code privately with the other device, then run lansync run on both."
             );
         }
-        Command::Join { folder } => {
+        Command::Join { folder, name } => {
+            let store = store()?;
             let code = if io::stdin().is_terminal() {
                 rpassword::prompt_password("Pairing code: ")?
             } else {
                 io::read_to_string(io::stdin())?
             };
-            store.join(&folder, &code)?;
+            store.join(&folder, &name.unwrap_or_else(host_name), &code)?;
             eprintln!("Ready. Start lansync run on both devices to pair and sync.");
         }
-        Command::AddDevice => println!("{}", store.add_device()?),
-        Command::Unpair => store.unpair()?,
+        Command::AddDevice => println!("{}", store()?.add_device()?),
+        // Reading the profile also works while another process syncs.
+        Command::Devices => {
+            let profile = Profile::read(&state)?.context("set up this device first")?;
+            println!("{}  {} (this device)", profile.this.id, profile.this.name);
+            for device in profile.others {
+                println!("{}  {}", device.id, device.name);
+            }
+        }
+        Command::RemoveDevice { id } => store()?.remove_device(&id)?,
+        Command::Unpair => store()?.unpair()?,
         Command::Run {
             port,
             connect,
@@ -100,7 +133,7 @@ fn app() -> Result<usize> {
                 interval: Duration::from_secs(interval),
                 once,
             };
-            return run(&store, options, &control);
+            return run(&store()?, options, &control);
         }
     }
     Ok(0)

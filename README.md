@@ -17,7 +17,9 @@ Keeps a folder in sync between Linux and Android devices on the same local IPv4 
 3. On the second, select **Enter pairing code**. Keep the code private; it works once.
 4. Select **Start sync** on both.
 
-To add a device, pause sync on the first device and select **Add device**. Once added, it can sync with any of the others.
+All devices are equal: any of them can add others and sync with any other, so losing one doesn't stop the rest. To add a device, pause sync on any paired device and select **Add device**.
+
+To remove a device, pause sync on any other one and select **Remove** next to it. The files already on it stay there. Each of the others stops syncing with it once it syncs with a device that knows about the removal.
 
 If the devices don't find each other, enter the first device's IP address under **Connection** on the second, and allow UDP 43173 and TCP 43174 in the firewall.
 
@@ -38,6 +40,10 @@ Leave `.lansync-work` folders alone; they are needed for recovery. On Linux, key
 lansync invite ~/Sync   # first device, prints the code
 lansync join ~/Sync     # other device, asks for the code
 lansync run             # both
+
+lansync add-device      # any paired device, prints a code for one more
+lansync devices         # lists IDs and names
+lansync remove-device 1a2b3c4d
 ```
 
 The command and the app share one profile, so only one can run at a time. See `lansync --help` for more.

@@ -89,13 +89,16 @@ fn read_string(env: &mut JNIEnv, string: JObject) -> jni::errors::Result<String>
     Ok(env.get_string(&JString::from(string))?.into())
 }
 
-fn call_for_path(method: &str, argument: Argument) -> Result<PathBuf> {
-    let path = call(method, argument, STRING)?.context("missing Android path")?;
+fn call_for_text(method: &str, argument: Argument) -> Result<String> {
+    let text = call(method, argument, STRING)?.context("missing Android text")?;
     Ok(nsh::with_env(|env| {
-        let path = env.new_local_ref(&path)?;
-        read_string(env, path)
-    })?
-    .into())
+        let text = env.new_local_ref(&text)?;
+        read_string(env, text)
+    })?)
+}
+
+fn call_for_path(method: &str, argument: Argument) -> Result<PathBuf> {
+    call_for_text(method, argument).map(PathBuf::from)
 }
 
 /// Boxed, as the future's own type names the lifetime of the JNI environment.
@@ -109,6 +112,10 @@ async fn open(intent: GlobalRef) -> Result<ActivityResult> {
 
 pub fn state() -> Result<PathBuf> {
     call_for_path("state", Argument::None)
+}
+
+pub fn device_name() -> String {
+    call_for_text("deviceName", Argument::None).unwrap_or_else(|_| "Android device".into())
 }
 
 /// The app's own folder, which needs no permission and shows in Android's file picker.

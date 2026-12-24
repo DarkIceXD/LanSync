@@ -180,7 +180,7 @@ mod tests {
     fn unpairing_removes_only_the_history() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(&dir.path().join("state"))?;
-        store.invite(&dir.path().join("sync"))?;
+        store.invite(&dir.path().join("sync"), "first")?;
         for name in ["index.json", "index-2.log", "group-index.json", "index.txt"] {
             fs::write(store.dir.join(name), "")?;
         }

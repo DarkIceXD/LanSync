@@ -60,8 +60,8 @@ class SyncTests(unittest.TestCase):
         return result
 
     def configure(self):
-        code = self.cli("host", "invite", self.host).stdout
-        self.cli("guest", "join", self.guest, code=code)
+        code = self.cli("host", "invite", self.host, "--name", "host").stdout
+        self.cli("guest", "join", self.guest, "--name", "guest", code=code)
         return code
 
     @contextlib.contextmanager
@@ -87,13 +87,21 @@ class SyncTests(unittest.TestCase):
         with self.server() as port:
             self.assertIn("another process is syncing this folder", self.sync(port, status=1).stderr)
 
+    def config(self, side):
+        return json.loads((self.base / f"{side}-state/config.json").read_bytes())
+
     def pairings(self, side):
         """Return the unused invitations and the number of paired devices."""
-        config = json.loads((self.base / f"{side}-state/config.json").read_bytes())
-        pairs = [config, *config["additional"]]
-        codes = [base64.b32encode(bytes(pair["secret"])).decode().rstrip("=")
-                 for pair in pairs if pair["peer"] is None]
-        return codes, len(pairs) - len(codes)
+        codes = [base64.b32encode(bytes(invitation["secret"])).decode().rstrip("=")
+                 for invitation in self.config(side)["invitations"] if invitation["device"] is None]
+        return codes, len(self.devices(side)) - 1
+
+    def devices(self, side):
+        """Return the IDs of the devices by name, as this one lists them."""
+        lines = self.cli(side, "devices").stdout.splitlines()
+        self.assertTrue(lines[0].endswith(" (this device)"), lines)
+        rows = [line.removesuffix(" (this device)").split("  ") for line in lines]
+        return {name: id for id, name in rows}
 
     def test_unpairing_and_reconfiguration(self):
         code = self.configure()
@@ -122,7 +130,7 @@ class SyncTests(unittest.TestCase):
                 return result.stderr.splitlines()
 
             paired, received, completed = messages()
-            self.assertRegex(paired, "^Paired with device [0-9a-f]{16}[.]$")
+            self.assertEqual(paired, "Paired with host.")
             self.assertEqual([received, completed], ['Received "notes".', "Sync complete."])
             (self.host / "notes").write_text("second")
             (self.guest / "notes").write_text("third")
@@ -172,7 +180,7 @@ class SyncTests(unittest.TestCase):
         self.assert_versions([self.guest], "new", "edit two")
 
     @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale enrollment test")
-    def test_new_guest_respects_creator_history_capacity(self):
+    def test_new_guest_respects_history_capacity(self):
         self.configure()
         (self.host / "sample").write_text("sample")
         with self.server() as port:
@@ -399,17 +407,115 @@ class SyncTests(unittest.TestCase):
         (self.host / "private").write_text("content")
         with self.server() as port:
             self.sync(port, status=1, side="wrong")
-            self.assertIsNone(json.loads((self.base / "host-state/config.json").read_text())["peer"])
+            self.assertEqual(self.pairings("host"), ([code.strip().replace("-", "")], 0))
             self.sync(port)
             self.sync(port, status=1, side="intruder")
             self.sync(port)
         self.assertFalse((self.base / "wrong/private").exists())
         self.assertFalse((self.base / "intruder/private").exists())
 
-    def add_guest(self, side):
-        code = self.cli("host", "add-device").stdout
-        self.cli(side, "join", self.base / side, code=code)
+    def add_guest(self, side, inviter="host"):
+        code = self.cli(inviter, "add-device").stdout
+        self.cli(side, "join", self.base / side, "--name", side, code=code)
         return code
+
+    def test_every_device_can_invite_after_the_first_one_is_lost(self):
+        self.configure()
+        (self.host / "notes").write_text("shared")
+        with self.server() as port:
+            self.sync(port)
+        # Each device only ever met the one that invited it.
+        for inviter, side in ("guest", "tablet"), ("tablet", "laptop"):
+            self.add_guest(side, inviter)
+            with self.server(inviter) as port:
+                self.sync(port, side=side)
+            self.assertEqual((self.base / side / "notes").read_text(), "shared")
+        self.assertEqual(list(self.devices("laptop")), ["laptop", "host", "guest", "tablet"])
+        (self.base / "laptop/notes").write_text("edited")
+        with self.server("guest") as port:
+            result = self.sync(port, side="laptop")
+            self.assertNotIn("joined", result.stderr)
+        self.assertEqual((self.guest / "notes").read_text(), "edited")
+        self.assertEqual(len(self.devices("guest")), 4)
+        # Nobody who knows the laptop is around once the first device returns.
+        with self.server() as port:
+            self.sync(port, side="laptop")
+        self.assertEqual((self.host / "notes").read_text(), "edited")
+        self.assertEqual(self.devices("host").keys(), self.devices("laptop").keys())
+        for side in ("host", "guest", "tablet", "laptop"):
+            self.assertEqual(self.pairings(side), ([], 3))
+
+    def test_removed_devices_are_refused_everywhere_until_invited_again(self):
+        self.configure()
+        with self.server() as port:
+            self.sync(port)
+        for side in ("tablet", "laptop"):
+            self.add_guest(side)
+            with self.server() as port:
+                self.sync(port, side=side)
+        with self.server() as port:
+            self.sync(port)
+        ids = self.devices("guest")
+        self.assertIn("remove this device on another one",
+                      self.cli("guest", "remove-device", ids["guest"], status=1).stderr)
+        self.cli("guest", "remove-device", "unknown", status=1)
+        # Even the first device can go.
+        self.cli("guest", "remove-device", ids["host"])
+        self.cli("guest", "remove-device", ids["host"], status=1)
+        self.cli("guest", "remove-device", ids["laptop"])
+        self.assertEqual(self.devices("guest"), {side: ids[side] for side in ("guest", "tablet")})
+        # Only their identities remain.
+        group = self.config("guest")["group"]
+        self.assertEqual([member["name"] for member in group["members"]], ["guest", "tablet"])
+        self.assertEqual(sorted(id[:8] for id in group["removed"]), sorted([ids["host"], ids["laptop"]]))
+        (self.guest / "private").write_text("not for everyone")
+        # The tablet learns of it from the guest, and the host from the tablet.
+        with self.server("guest") as port:
+            self.assertIn("host was removed on another device.", self.sync(port, side="tablet").stderr)
+        self.assertEqual(list(self.devices("tablet")), ["tablet", "guest"])
+        (self.host / "late").write_text("from a removed device")
+        # What it invites afterwards does not get in either.
+        self.add_guest("stranger")
+        with self.server() as port:
+            self.sync(port, side="stranger")
+        with self.server("tablet") as port:
+            self.assertIn("ended the session",
+                          self.sync(port, side="stranger", status=1).stderr)
+            for side in ("host", "laptop"):
+                for _ in range(2):
+                    self.assertIn("this device was removed", self.sync(port, side=side, status=1).stderr)
+        self.cli("host", "add-device", status=1)
+        self.cli("host", "remove-device", ids["guest"], status=1)
+        for side in ("host", "laptop", "stranger"):
+            self.assertFalse((self.base / side / "private").exists())
+        for folder in (self.guest, self.base / "tablet"):
+            self.assertFalse((folder / "late").exists())
+        self.cli("host", "unpair")
+        code = self.cli("tablet", "add-device").stdout
+        self.cli("host", "join", self.host, "--name", "host", code=code)
+        with self.server("tablet") as port:
+            self.sync(port, side="host")
+        self.assertEqual((self.host / "private").read_text(), "not for everyone")
+        self.assertEqual((self.base / "tablet/late").read_text(), "from a removed device")
+        self.assertNotEqual(self.devices("tablet")["host"], ids["host"])
+
+    def test_a_running_device_stops_once_it_was_removed(self):
+        self.configure()
+        with self.server() as port:
+            self.sync(port)
+        ids = self.devices("host")
+        # Whichever ranks lower waits for calls, but either way learns of it.
+        for remover, removed in ("host", "guest"), ("guest", "host"):
+            with self.subTest(removed=removed):
+                states = [self.base / f"{side}-state" for side in ("host", "guest")]
+                saved = [shutil.copytree(state, self.base / f"saved-{state.name}") for state in states]
+                self.cli(remover, "remove-device", ids[removed])
+                with self.server(remover):
+                    result = self.cli(removed, "run", "--port", 0, status=1)
+                self.assertIn("this device was removed", result.stderr)
+                for state, copy in zip(states, saved):
+                    shutil.rmtree(state)
+                    copy.rename(state)
 
     def test_group_invitations_and_discovery(self):
         first = self.configure()
@@ -472,15 +578,21 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((tablet / "notes").read_text(), "resolved")
 
     def wait_for_files(self, folder, expected):
+        """Wait until the files have this content, or are gone if it is None."""
+        def content(name):
+            try:
+                return (folder / name).read_text()
+            except FileNotFoundError:
+                return None
+
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if all((folder / name).is_file() and (folder / name).read_text() == value
-                   for name, value in expected.items()):
+            if all(content(name) == value for name, value in expected.items()):
                 return
             time.sleep(0.05)
         self.fail(f"{folder.name} did not receive {list(expected)}")
 
-    def test_running_devices_elect_a_host_and_rejoin_the_creator(self):
+    def test_running_devices_go_on_without_one_and_take_it_back(self):
         self.configure()
         for name in ("notes", "obsolete", "conflict"):
             (self.host / name).write_text("original")
@@ -493,12 +605,12 @@ class SyncTests(unittest.TestCase):
 
         with contextlib.ExitStack() as peers:
             with self.server() as port:
-                (self.host / "online").write_text("creator online")
+                (self.host / "online").write_text("host online")
                 # A keeps its previously configured address even after B stops.
                 peers.enter_context(self.server("guest", "--interval", 1, "--connect", f"127.0.0.1:{port}"))
                 peers.enter_context(self.server("tablet", "--interval", 1))
                 for folder in (self.guest, tablet):
-                    self.wait_for_files(folder, {"online": "creator online"})
+                    self.wait_for_files(folder, {"online": "host online"})
 
             (self.guest / "upload").write_text("from phone")
             (self.guest / "notes").write_text("edited while offline")
@@ -507,8 +619,7 @@ class SyncTests(unittest.TestCase):
             (tablet / "obsolete").unlink()
             (tablet / "new").write_text("from tablet")
             self.wait_for_files(tablet, {"notes": "edited while offline"})
-            self.wait_for_files(self.guest, {"new": "from tablet"})
-            self.assertFalse((self.guest / "obsolete").exists())
+            self.wait_for_files(self.guest, {"new": "from tablet", "obsolete": None})
             for folder in (self.guest, tablet):
                 self.wait_for_files(folder, kept_versions("conflict", "phone", "tablet"))
             self.assertEqual((self.guest / "upload").read_text(), "from phone")
@@ -516,11 +627,10 @@ class SyncTests(unittest.TestCase):
 
             with self.server():
                 self.wait_for_files(self.host, {"notes": "edited while offline", "new": "from tablet",
-                                                "upload": "from phone"})
-                self.assertFalse((self.host / "obsolete").exists())
-                (self.host / "returned").write_text("creator back")
+                                                "upload": "from phone", "obsolete": None})
+                (self.host / "returned").write_text("host back")
                 for folder in (self.guest, tablet):
-                    self.wait_for_files(folder, {"returned": "creator back"})
+                    self.wait_for_files(folder, {"returned": "host back"})
 
     def test_restarted_guests_keep_history_when_either_accepts_the_connection(self):
         self.configure()
@@ -539,13 +649,13 @@ class SyncTests(unittest.TestCase):
         with self.server("tablet") as port:
             self.sync(port)
         self.assertFalse((self.guest / "notes").exists())
-        (self.host / "notes").write_text("independent creator edit")
+        (self.host / "notes").write_text("independent host edit")
         with self.server() as port:
             self.sync(port)
             self.sync(port, side="tablet")
         for folder in (self.guest, tablet):
-            self.assert_versions([folder], "notes", "independent creator edit")
-        self.assertEqual((self.host / "notes").read_text(), "independent creator edit")
+            self.assert_versions([folder], "notes", "independent host edit")
+        self.assertEqual((self.host / "notes").read_text(), "independent host edit")
 
     def test_new_guest_carries_deletions_to_a_previously_offline_guest(self):
         self.configure()
@@ -648,17 +758,15 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((self.host / "later").read_text(), "pending")
         self.assertFalse(journal.exists())
 
-    def test_pairing_survives_a_link_lost_before_or_after_the_membership_arrives(self):
+    def test_pairing_survives_a_link_lost_before_or_after_the_group_arrives(self):
         self.configure()
         (self.host / "entry").write_text("from host")
 
-        def stored(side, field):
-            return json.loads((self.base / f"{side}-state/config.json").read_bytes())[field]
-
         with self.server() as port:
-            self.intercept(port, lambda to_host, _: not to_host and stored("host", "peer"))
-            self.assertIsNone(stored("guest", "peer"))
-            self.intercept(port, lambda to_host, _: to_host and stored("guest", "membership"))
+            self.intercept(port, lambda to_host, _: not to_host and self.config("host")["invitations"][0]["device"])
+            self.assertIsNone(self.config("guest")["group"])
+            self.intercept(port, lambda to_host, _: to_host and self.config("guest")["group"])
+            self.assertEqual(self.config("guest")["invitations"], [])
             self.assertFalse((self.guest / "entry").exists())
             self.sync(port)
             self.assertEqual((self.guest / "entry").read_text(), "from host")

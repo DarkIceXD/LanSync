@@ -7,8 +7,9 @@ mod plan;
 use crate::{
     control::{Control, Event},
     files::{Scan, Tree},
-    model::{MAX_PATHS, Manifest},
-    profile::{Config, Membership, Role},
+    group::{Group, Introduction},
+    model::MAX_PATHS,
+    profile::Config,
     progress::Meter,
     store::Store,
     wire::{Channel, Peer, Side},
@@ -17,52 +18,116 @@ use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use std::{net::TcpStream, time::Instant};
 
-// An invited device gets its membership on first contact, or again if it could
-// not save it. Both sides then continue with the same round as any two members.
-fn admit(
+// Without a group, this tells the other device that it was removed.
+fn send_group(ch: &mut Channel, group: Option<&Group>) -> Result<()> {
+    ch.write_json(&group.map(|group| (&group.secret, &group.members)))?;
+    group.map_or(Ok(()), |group| ch.write_json(&group.removed))
+}
+
+fn receive_group(ch: &mut Channel) -> Result<Option<Group>> {
+    let Some((secret, members)) = ch.read_json()? else {
+        return Ok(None);
+    };
+    Ok(Some(Group {
+        secret,
+        members,
+        removed: ch.read_json()?,
+    }))
+}
+
+// An invited device gets the group on first contact, or again if it could not
+// save it. Both sides then continue with the same round as any two members.
+fn pair(
     ch: &mut Channel,
-    peer: Peer,
+    slot: usize,
+    device: [u8; 32],
     config: &mut Config,
     store: &Store,
-    tree: &Tree,
     control: &Control,
 ) -> Result<()> {
-    let (slot, device) = match peer {
-        Peer::Member(device) => {
-            ensure!(
-                config.role == Role::Joined || config.paired_with(&device),
-                "member has no invitation record"
-            );
-            return Ok(());
-        }
-        Peer::Invited { slot, device } => (slot, device),
-    };
-    let first = config.pairing_mut(slot).peer.is_none();
-    ensure!(
-        !first || !config.paired_with(&device),
-        "device is already paired"
-    );
-    config.pairing_mut(slot).peer = Some(device);
-    match config.role {
-        Role::Creator => {
+    let (identity, signing) = (config.identity(), config.signing_key());
+    if let Some(group) = &mut config.group {
+        let introduction: Introduction = ch.read_json()?;
+        let used = config.invitations[slot].device.replace(device);
+        if used.is_none() {
+            let known = group.find(&device).is_some() || group.removed(&device);
+            ensure!(!known, "device was already paired");
+            group.add(device, introduction, identity, &signing);
             // Use up the invitation before the device can act on it.
             store.save_config(config)?;
-            ch.write_json(&config.enroll(&device)?)?;
         }
-        Role::Joined => {
-            let membership: Membership = ch.read_json()?;
-            membership.verify(&config.identity(), &membership.certificate)?;
-            store.checkpoint(&Manifest::new())?;
-            config.membership = Some(membership);
-            config.generation = tree.generation;
-            store.save_config(config)?;
+        send_group(ch, config.group.as_ref())?;
+        if used.is_some() {
+            return Ok(());
         }
+    } else {
+        ch.write_json(&Introduction {
+            name: config.name.clone(),
+            key: signing.verifying_key(),
+        })?;
+        let group = receive_group(ch)?.context("incomplete invitation")?;
+        ensure!(group.find(&identity).is_some(), "incomplete invitation");
+        config.group = Some(group);
+        config.invitations.clear();
+        store.save_config(config)?;
     }
-    if first {
-        control.emit(Event::Paired {
-            device: HEXLOWER.encode(&device[..8]),
-        });
+    let name = config.group()?.name(&device);
+    control.emit(Event::Paired { name });
+    Ok(())
+}
+
+// Every round starts with the device lists, so news of who joined or was
+// removed spreads like changes to files do.
+fn greet(
+    ch: &mut Channel,
+    side: Side,
+    device: [u8; 32],
+    config: &mut Config,
+    store: &Store,
+    control: &Control,
+) -> Result<()> {
+    let identity = config.identity();
+    let group = config.group.as_mut().context("pair this device first")?;
+    let removed = group.removed(&device);
+    let ours = (!removed).then_some(&*group);
+    // Taking turns works for lists of any size, unlike both sending at once.
+    let theirs = match side {
+        Side::Initiator => {
+            send_group(ch, ours)?;
+            receive_group(ch)?
+        }
+        Side::Responder => {
+            let theirs = receive_group(ch)?;
+            send_group(ch, ours)?;
+            theirs
+        }
+    };
+    ensure!(
+        !removed,
+        "{} was removed from this group",
+        group.name(&device)
+    );
+    let Some(theirs) = theirs else {
+        ensure!(
+            group.find(&device).is_some(),
+            "an unknown device refused to sync"
+        );
+        group.remove(&identity);
+        store.save_config(config)?;
+        return config.ensure_member();
+    };
+    let before = group.clone();
+    let changes = group.merge(&device, theirs)?;
+    // Its list shows that the device saved the group, so it will not pair again.
+    let invitations = config.invitations.len();
+    config.invitations.retain(|invitation| {
+        let done = |used| used == device || group.removed(&used);
+        !invitation.device.is_some_and(done)
+    });
+    if *group != before || config.invitations.len() != invitations {
+        store.save_config(config)?;
     }
+    changes.into_iter().for_each(|change| control.emit(change));
     Ok(())
 }
 
@@ -77,18 +142,25 @@ fn check_capacity(local: usize, remote: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
-/// Runs a round and returns its unresolved conflicts.
+/// Runs a round. Returns the other device and the unresolved conflicts.
 pub fn sync(
     socket: TcpStream,
     side: Side,
     store: &Store,
     tree: &Tree,
     control: &Control,
-) -> Result<usize> {
+) -> Result<([u8; 32], usize)> {
     let mut config = store.config()?;
     let (mut ch, peer) = Channel::open(socket, side, &config, control)
         .context("authenticating the encrypted session")?;
-    admit(&mut ch, peer, &mut config, store, tree, control)?;
+    let device = match peer {
+        Peer::Unverified(device) => device,
+        Peer::Invited { slot, device } => {
+            pair(&mut ch, slot, device, &mut config, store, control)?;
+            device
+        }
+    };
+    greet(&mut ch, side, device, &mut config, store, control)?;
 
     let id = HEXLOWER.encode(&config.identity());
     let recovering = config.generation != tree.generation;
@@ -176,5 +248,5 @@ pub fn sync(
         "manifest_bytes": sent.bytes,
         "manifest_records": sent.records,
     })));
-    Ok(conflicts)
+    Ok((device, conflicts))
 }

@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use anyhow::{Error, Result};
-use lansync::{Profile, Role, Store, parse_address};
+use lansync::{Device, Profile, Store, parse_address};
 use nsh_base::{alert_dialog, dialog, theme};
 use nsh_core::{
     element::{Owner, Stored, blocking, set_interval, stored},
@@ -60,9 +60,17 @@ impl Dashboard {
             .unwrap_or_else(|| self.folder.get())
     }
 
-    fn creator(self) -> bool {
+    /// This device's own entry, then the others it is paired with.
+    fn devices(self) -> (Option<Device>, Vec<Device>) {
+        self.profile.with(|p| match p {
+            Some(p) => (Some(p.this.clone()), p.others.clone()),
+            None => (None, Vec::new()),
+        })
+    }
+
+    fn connected(self) -> bool {
         self.profile
-            .with(|p| p.as_ref().is_some_and(|p| p.role == Role::Creator))
+            .with(|p| p.as_ref().is_some_and(|p| !p.others.is_empty()))
     }
 
     fn invitation(self) -> String {
@@ -130,7 +138,8 @@ impl Dashboard {
             match mode {
                 Editor::Join => {
                     let folder = self.folder_path();
-                    self.change(move |store| store.join(&folder, &value))
+                    let name = platform::device_name();
+                    self.change(move |store| store.join(&folder, &name, &value))
                         .await?;
                 }
                 Editor::Address => {
@@ -149,7 +158,8 @@ impl Dashboard {
     fn invite(self) {
         self.run(async move {
             let folder = self.folder_path();
-            self.change(move |store| store.invite(&folder).map(drop))
+            let name = platform::device_name();
+            self.change(move |store| store.invite(&folder, &name).map(drop))
                 .await
         });
     }
@@ -158,11 +168,27 @@ impl Dashboard {
         self.run(self.change(|store| store.add_device().map(drop)));
     }
 
+    fn remove_device(self, device: Device) {
+        self.run(async move {
+            let title = format!("Remove {}?", device.name);
+            let confirmed = confirmed(
+                &title,
+                "It keeps the files it has, but the devices of this group stop syncing with it as soon as they hear of this. To return, it needs a new code.",
+                "Remove device",
+            );
+            if confirmed.await? {
+                self.change(move |store| store.remove_device(&device.id))
+                    .await?;
+            }
+            Ok(())
+        });
+    }
+
     fn unpair(self) {
         self.run(async move {
             let confirmed = confirmed(
                 "Set up a new connection?",
-                "This device will forget its paired devices and sync history. Your files stay in the folder. Pairing again needs a new code.",
+                "This device will forget its paired devices and sync history. Your files stay in the folder. Pairing again needs a new code, and the others list this device until you remove it there.",
                 "Set up again",
             );
             if confirmed.await? {
@@ -231,7 +257,7 @@ async fn confirmed(title: &str, description: &str, action: &str) -> Result<bool>
 
 pub(crate) fn screen(session: Arc<Session>) -> impl IntoElement {
     let live = session.live();
-    let paired = stored(live.paired);
+    let device_changes = stored(live.device_changes);
     let s = Dashboard {
         owner: Owner::current(),
         session: stored(session),
@@ -248,9 +274,9 @@ pub(crate) fn screen(session: Arc<Session>) -> impl IntoElement {
     s.run(s.reload());
     set_interval(Duration::from_millis(450), move || {
         s.update_live();
-        let count = s.live.with_untracked(|l| l.paired);
-        if count != paired.get() && !s.busy.get_untracked() {
-            paired.replace(count);
+        let count = s.live.with_untracked(|l| l.device_changes);
+        if count != device_changes.get() && !s.busy.get_untracked() {
+            device_changes.replace(count);
             s.run(s.reload());
         }
     });

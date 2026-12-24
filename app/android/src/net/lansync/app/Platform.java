@@ -27,6 +27,12 @@ final class Platform {
     return new File(context.getFilesDir(), "Sync").getCanonicalFile();
   }
 
+  /** The name that Android's settings show for this device. */
+  static String deviceName(Context context) {
+    String name = Settings.Global.getString(context.getContentResolver(), Settings.Global.DEVICE_NAME);
+    return name != null ? name : Build.MODEL;
+  }
+
   static String folderPath(Context context) throws IOException {
     return folder(context).getPath();
   }

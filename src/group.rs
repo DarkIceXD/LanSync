@@ -1,0 +1,370 @@
+//! The devices that share a folder. Each of them holds the whole list, so any
+//! can invite or remove others, and the group outlives the loss of any device.
+use crate::control::Event;
+use anyhow::{Context, Result, ensure};
+use data_encoding::HEXLOWER;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+// Devices exchange the members and the removed ones as a record each, which
+// these fit. Limiting additions means that a removal never has to fail.
+const MAX_MEMBERS: usize = 64;
+const MAX_ADDITIONS: usize = 900;
+const MAX_NAME: usize = 64;
+
+/// What a joining device tells the one that invited it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Introduction {
+    pub name: String,
+    pub key: VerifyingKey,
+}
+
+/// A device of the group, vouched for by the one that invited it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    pub device: [u8; 32],
+    pub name: String,
+    key: VerifyingKey,
+    inviter: [u8; 32],
+    certificate: Signature,
+}
+
+fn statement(device: &[u8; 32], key: &VerifyingKey, name: &str) -> Vec<u8> {
+    [device, key.as_bytes(), name.as_bytes()].concat()
+}
+
+impl Member {
+    fn vouched_by(&self, inviter: &Member) -> bool {
+        let statement = statement(&self.device, &self.key, &self.name);
+        let verified = inviter.key.verify_strict(&statement, &self.certificate);
+        self.inviter == inviter.device && verified.is_ok()
+    }
+}
+
+/// Makes a name safe to show, wherever it came from.
+pub fn clean_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    match name.trim() {
+        "" => "Unnamed device".into(),
+        name => name.chars().take(MAX_NAME).collect(),
+    }
+}
+
+/// The part of an identity that people compare and type.
+pub fn short_id(device: &[u8; 32]) -> String {
+    HEXLOWER.encode(&device[..4])
+}
+
+fn find<'a>(members: &'a [Member], device: &[u8; 32]) -> Option<&'a Member> {
+    members.iter().find(|member| member.device == *device)
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    /// Lets the devices find and call each other. Removed devices still know
+    /// it, so it never proves membership.
+    pub secret: [u8; 32],
+    pub members: Vec<Member>,
+    /// The identities of former members. Their certificates stay valid, so
+    /// only this keeps them out, and it never shrinks. To return, a removed
+    /// device needs a new identity and invitation.
+    pub removed: BTreeSet<String>,
+}
+
+impl Group {
+    /// Starts a group with its first device.
+    pub fn found(device: [u8; 32], introduction: Introduction, signing: &SigningKey) -> Self {
+        let mut group = Self {
+            secret: rand::random(),
+            members: Vec::new(),
+            removed: BTreeSet::new(),
+        };
+        group.add(device, introduction, device, signing);
+        group
+    }
+
+    /// Adds a device on behalf of its inviter.
+    pub fn add(
+        &mut self,
+        device: [u8; 32],
+        introduction: Introduction,
+        inviter: [u8; 32],
+        signing: &SigningKey,
+    ) {
+        let Introduction { name, key } = introduction;
+        let name = clean_name(&name);
+        self.members.push(Member {
+            certificate: signing.sign(&statement(&device, &key, &name)),
+            device,
+            name,
+            key,
+            inviter,
+        });
+    }
+
+    pub fn ensure_room(&self) -> Result<()> {
+        ensure!(
+            self.members.len() < MAX_MEMBERS,
+            "a group can have {MAX_MEMBERS} devices; remove one first"
+        );
+        ensure!(
+            self.members.len() + self.removed.len() < MAX_ADDITIONS,
+            "{MAX_ADDITIONS} devices joined this group over time; start a new one to add more"
+        );
+        Ok(())
+    }
+
+    pub fn find(&self, device: &[u8; 32]) -> Option<&Member> {
+        find(&self.members, device)
+    }
+
+    pub fn name(&self, device: &[u8; 32]) -> String {
+        self.find(device)
+            .map_or_else(|| short_id(device), |member| member.name.clone())
+    }
+
+    pub fn removed(&self, device: &[u8; 32]) -> bool {
+        self.removed.contains(&HEXLOWER.encode(device))
+    }
+
+    pub fn remove(&mut self, device: &[u8; 32]) {
+        self.members.retain(|member| member.device != *device);
+        self.removed.insert(HEXLOWER.encode(device));
+    }
+
+    // Whether invitations lead from a member to this device. That lets it in
+    // even if its inviter was lost before it could tell anyone else.
+    fn vouches(&self, device: &[u8; 32], theirs: &[Member]) -> bool {
+        let mut device = device;
+        // Every step uses up an entry, unless the invitations form a loop.
+        for _ in 0..=theirs.len() {
+            if self.find(device).is_some() {
+                return true;
+            }
+            if self.removed(device) {
+                return false;
+            }
+            let Some(member) = find(theirs, device) else {
+                return false;
+            };
+            // The next step verifies a key that only their list has.
+            let inviter = self
+                .find(&member.inviter)
+                .or_else(|| find(theirs, &member.inviter));
+            if !inviter.is_some_and(|inviter| member.vouched_by(inviter)) {
+                return false;
+            }
+            device = &member.inviter;
+        }
+        false
+    }
+
+    /// Adopts what another device knows, once that device proves to be a
+    /// member. Returns an event for every device that came or went.
+    pub fn merge(&mut self, device: &[u8; 32], theirs: Group) -> Result<Vec<Event>> {
+        ensure!(
+            self.vouches(device, &theirs.members),
+            "no device known here vouches for {}; sync with one that knows it, or invite it again",
+            short_id(device)
+        );
+        let mut changes = Vec::new();
+        self.removed.extend(theirs.removed);
+        for member in std::mem::take(&mut self.members) {
+            if self.removed(&member.device) {
+                changes.push(Event::DeviceRemoved { name: member.name });
+            } else {
+                self.members.push(member);
+            }
+        }
+        for member in theirs.members {
+            if self.find(&member.device).is_none() && !self.removed(&member.device) {
+                let name = member.name.clone();
+                changes.push(Event::DeviceAdded { name });
+                self.members.push(member);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Finds a member by the start of its identity.
+    pub fn by_id(&self, id: &str) -> Result<&Member> {
+        let mut matches = self
+            .members
+            .iter()
+            .filter(|member| HEXLOWER.encode(&member.device).starts_with(id));
+        let member = matches
+            .next()
+            .context("no device of this group has that ID")?;
+        ensure!(
+            matches.next().is_none(),
+            "several devices have an ID that starts with {id:?}"
+        );
+        Ok(member)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signing(device: u8) -> SigningKey {
+        SigningKey::from_bytes(&[device; 32])
+    }
+
+    fn introduction(device: u8) -> Introduction {
+        Introduction {
+            name: format!("device {device}"),
+            key: signing(device).verifying_key(),
+        }
+    }
+
+    fn invite(group: &Group, inviter: u8, device: u8) -> Group {
+        let mut group = group.clone();
+        group.add(
+            [device; 32],
+            introduction(device),
+            [inviter; 32],
+            &signing(inviter),
+        );
+        group
+    }
+
+    fn active(group: &Group) -> Vec<u8> {
+        let mut devices: Vec<_> = group.members.iter().map(|m| m.device[0]).collect();
+        devices.sort();
+        devices
+    }
+
+    #[test]
+    fn a_chain_of_invitations_introduces_devices_the_group_never_met() -> Result<()> {
+        let first = Group::found([1; 32], introduction(1), &signing(1));
+        let second = invite(&first, 1, 2);
+        let fourth = invite(&invite(&second, 2, 3), 3, 4);
+        let mut known = second.clone();
+        assert_eq!(known.merge(&[4; 32], fourth.clone())?.len(), 2);
+        assert_eq!(active(&known), [1, 2, 3, 4]);
+        assert!(known.merge(&[4; 32], fourth.clone())?.is_empty());
+
+        // The inviter is what connects a device to the group.
+        let mut stranger = Group::found([1; 32], introduction(9), &signing(9));
+        stranger.add([4; 32], introduction(4), [1; 32], &signing(9));
+        let looped = invite(&invite(&second, 5, 4), 4, 5);
+        let claimed = invite(&second, 9, 4);
+        let mut renamed = fourth.clone();
+        renamed.members[3].name = "device 1".into();
+        let mut rekeyed = fourth.clone();
+        rekeyed.members[2].key = signing(9).verifying_key();
+        rekeyed.members.pop();
+        rekeyed.add([4; 32], introduction(4), [3; 32], &signing(9));
+        let mut missing = fourth;
+        missing.members.remove(2);
+        for (device, theirs) in [
+            (4, stranger),
+            (4, looped),
+            (4, claimed),
+            (4, renamed),
+            (4, rekeyed),
+            (4, missing),
+            (6, second.clone()),
+        ] {
+            let mut group = second.clone();
+            assert!(group.merge(&[device; 32], theirs).is_err());
+            assert_eq!(active(&group), [1, 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_reaches_everyone_and_ends_the_right_to_invite() -> Result<()> {
+        let first = Group::found([1; 32], introduction(1), &signing(1));
+        let everyone = invite(&invite(&first, 1, 2), 2, 3);
+        let mut remover = everyone.clone();
+        remover.remove(&[2; 32]);
+        // Those it invited before stay.
+        assert_eq!(active(&remover), [1, 3]);
+        let mut other = everyone.clone();
+        assert_eq!(other.merge(&[1; 32], remover.clone())?.len(), 1);
+        assert!(other == remover);
+        // An outdated list does not bring it back.
+        assert!(other.merge(&[3; 32], everyone.clone())?.is_empty());
+        assert!(other == remover);
+        // Nor do its certificate and those it issues now.
+        let forged = invite(&everyone, 2, 4);
+        for device in [2, 4] {
+            assert!(other.merge(&[device; 32], forged.clone()).is_err());
+        }
+        assert!(other == remover);
+        Ok(())
+    }
+
+    #[test]
+    fn devices_invited_by_a_forgotten_one_need_an_introduction() -> Result<()> {
+        let mut absent = Group::found([1; 32], introduction(1), &signing(1));
+        absent = invite(&absent, 1, 5);
+        let mut others = invite(&invite(&absent, 1, 2), 2, 3);
+        others.remove(&[2; 32]);
+        assert!(absent.merge(&[3; 32], others.clone()).is_err());
+        assert_eq!(absent.merge(&[5; 32], others.clone())?.len(), 1);
+        assert!(absent.merge(&[3; 32], others)?.is_empty());
+        assert_eq!(active(&absent), [1, 3, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn both_lists_fit_a_record_and_removals_make_room() -> Result<()> {
+        let fits = |record: Vec<u8>| record.len() <= 65535 - 16;
+        let widest = Introduction {
+            name: "\u{10ffff}".repeat(MAX_NAME + 1),
+            key: signing(255).verifying_key(),
+        };
+        let mut group = Group::found([255; 32], widest.clone(), &signing(255));
+        while group.ensure_room().is_ok() {
+            group.add([255; 32], widest.clone(), [255; 32], &signing(255));
+        }
+        assert_eq!(group.members.len(), MAX_MEMBERS);
+        assert!(fits(serde_json::to_vec(&Some((
+            &group.secret,
+            &group.members
+        )))?));
+
+        let mut group = Group::found([255; 32], widest.clone(), &signing(255));
+        let mut added = 1u16;
+        while group.ensure_room().is_ok() {
+            let mut device = [0; 32];
+            device[..2].copy_from_slice(&added.to_be_bytes());
+            group.add(device, widest.clone(), [255; 32], &signing(255));
+            group.remove(&device);
+            added += 1;
+        }
+        assert_eq!(usize::from(added), MAX_ADDITIONS);
+        assert_eq!(active(&group), [255]);
+        // Devices that did not know of each other's additions can exceed the limit.
+        for extra in 0..50 {
+            group.remove(&[extra; 32]);
+        }
+        assert!(fits(serde_json::to_vec(&group.removed)?));
+        Ok(())
+    }
+
+    #[test]
+    fn names_and_ids_are_safe_to_show_and_type() {
+        let mut group = Group::found([1; 32], introduction(1), &signing(1));
+        for (device, name) in [(2, " \u{1b}[31mphone\n"), (3, "\n")] {
+            let introduction = Introduction {
+                name: name.into(),
+                ..introduction(device)
+            };
+            group.add([device; 32], introduction, [1; 32], &signing(1));
+        }
+        let names: Vec<_> = group.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["device 1", "[31mphone", "Unnamed device"]);
+        assert_eq!(short_id(&[2; 32]), "02020202");
+        assert_eq!(group.by_id("02020202").unwrap().device, [2; 32]);
+        for id in ["", "0", "04", "2"] {
+            assert!(group.by_id(id).is_err());
+        }
+        group.remove(&[2; 32]);
+        assert!(group.by_id("02020202").is_err());
+    }
+}

@@ -33,7 +33,8 @@ fn root() -> Root {
 // Pairs one device with the running session and syncs it once.
 fn sync_guest(folder: &Path, code: &str, port: u16) {
     let store = Store::open(&folder.with_extension("state")).unwrap();
-    store.join(folder, code).unwrap();
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    store.join(folder, name, code).unwrap();
     let options = Options {
         connect: Some(lansync::parse_address(&format!("127.0.0.1:{port}")).unwrap()),
         once: true,
@@ -142,6 +143,18 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
     app.press("Change folder or pairing").unwrap();
     assert!(app.screen().shows("Folder sync"));
+    let others = || -> Vec<_> {
+        let profile = session.profile().unwrap().unwrap();
+        profile.others.into_iter().map(|d| d.name).collect()
+    };
+    app.press("Remove guest-1").unwrap();
+    assert_eq!(others(), ["guest-1", "guest-2"]);
+    app.on_dialog(|_| DialogAnswer::Press("Remove device".into()));
+    app.press("Remove guest-1").unwrap();
+    app.wait_for_gone("guest-1", Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(others(), ["guest-2"]);
+    assert!(app.screen().shows("guest-2"));
     app.on_dialog(|_| DialogAnswer::Press("Set up again".into()));
     app.press("Change folder or pairing").unwrap();
     app.wait_for("Pair a device").unwrap();
@@ -217,7 +230,9 @@ fn a_run_can_stop_at_any_time_and_start_again() {
     let dir = tempdir().unwrap();
     let session = Session::new(dir.path().join("state"));
     let folder = dir.path().join("sync");
-    session.change(|store| store.invite(&folder)).unwrap();
+    session
+        .change(|store| store.invite(&folder, "first"))
+        .unwrap();
     // The platform can call `run` after the user already paused, or without a start.
     session.begin().unwrap();
     assert!(session.begin().is_err());

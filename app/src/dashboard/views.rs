@@ -22,7 +22,7 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                     .rounded_full()
                     .bg(move || theme().secondary)
                     .child(view().size(px(7.0)).rounded_full().bg(move || {
-                        if paired() {
+                        if s.connected() {
                             theme().primary
                         } else {
                             theme().muted_foreground
@@ -30,11 +30,11 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                     }))
                     .child(
                         text(move || {
-                            s.profile.with(|p| match p.as_ref().map(|p| &p.role) {
-                                None => "Not paired",
-                                Some(Role::Creator) => "Invitation creator",
-                                Some(Role::Joined) => "Joined device",
-                            })
+                            if s.connected() {
+                                "Paired"
+                            } else {
+                                "Not paired"
+                            }
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -106,6 +106,7 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                             move || invitation(s),
                         ))
                         .child(details)
+                        .child(when(move || s.connected(), move || devices(s)))
                         .child(when(paired, move || activity(s)))
                 },
             )
@@ -190,7 +191,7 @@ fn folder_card(s: Dashboard) -> impl IntoElement {
 fn pairing(s: Dashboard) -> impl IntoElement {
     detail_card(Icon::Pair, "Device pairing")
         .child(ui::note(
-            "Invite another device, or join with a code from the invitation creator.",
+            "Invite another device, or join with a code from any device that already syncs.",
         ))
         .child(
             ui::actions()
@@ -233,11 +234,10 @@ fn status(s: Dashboard) -> impl IntoElement {
                 }
                 _ => (),
             }
-            let mut label = match (p.peers, p.role) {
-                (0, _) => "Awaiting first connection".into(),
-                (_, Role::Joined) => "Paired · Connects automatically".into(),
-                (1, _) => "1 paired device".into(),
-                (count, _) => format!("{count} paired devices"),
+            let mut label = match p.others.len() {
+                0 => "Awaiting first connection".into(),
+                1 => "1 paired device".into(),
+                count => format!("{count} paired devices"),
             };
             s.live.with(|l| {
                 if !l.last_sync.is_empty() {
@@ -282,14 +282,10 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
     let locked = move || s.locked();
     detail_card(Icon::Settings, "Device settings")
         .child(ui::note(move || {
-            if s.creator() {
-                if s.invitation().is_empty() {
-                    "Invite another device to sync this folder."
-                } else {
-                    "Use the pairing code above to add a device."
-                }
-            } else {
+            if s.invitation().is_empty() {
                 "Devices connect automatically on your local network."
+            } else {
+                "Use the pairing code above to add a device."
             }
         }))
         .child(when(
@@ -300,18 +296,57 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
             ui::actions()
                 .mt(Length::Auto)
                 .child(when(
-                    move || s.creator() && s.invitation().is_empty(),
+                    move || s.connected() && s.invitation().is_empty(),
                     move || ui::button("Add device", Secondary, locked, move || s.add_device()),
                 ))
-                .child(when(
-                    move || !s.creator(),
-                    move || {
-                        ui::button("Connection", Secondary, locked, move || {
-                            s.edit(Some(Editor::Address))
-                        })
-                    },
-                )),
+                .child(ui::button("Connection", Secondary, locked, move || {
+                    s.edit(Some(Editor::Address))
+                })),
         )
+}
+
+// The IDs tell devices with the same name apart.
+fn device_row(name: impl IntoReactive<SharedString>, id: impl IntoReactive<SharedString>) -> View {
+    let label = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(
+            text(name)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(ui::note(id));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .min_h(px(44.0))
+        .child(label)
+}
+
+fn devices(s: Dashboard) -> impl IntoElement {
+    let this = move || s.devices().0;
+    let others = each(
+        move || s.devices().1,
+        |device| device.id.clone(),
+        move |device, _| {
+            let remove = ui::button(
+                "Remove",
+                Secondary,
+                move || s.locked(),
+                move || s.remove_device(device.get_untracked()),
+            )
+            .accessibility_label(move || format!("Remove {}", device.get().name));
+            device_row(move || device.get().name, move || device.get().id).child(remove)
+        },
+    );
+    ui::card(Icon::Pair, "Devices")
+        .child(device_row(
+            move || this().map(|d| d.name).unwrap_or_default(),
+            move || this().map_or_else(String::new, |d| format!("{} · This device", d.id)),
+        ))
+        .child(others)
 }
 
 fn activity(s: Dashboard) -> impl IntoElement {
@@ -358,7 +393,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
     );
     if mode == Editor::Address {
         body = body.child(ui::note(
-            "Leave blank to find devices automatically. To prefer one, enter its IPv4 address, adding a port only if it doesn’t use 43174. Use the invitation creator for the first sync.",
+            "Leave blank to find devices automatically. To prefer one, enter its IPv4 address, adding a port only if it doesn’t use 43174. For the first sync, use the device that shows the pairing code.",
         ));
     }
     let content = body
