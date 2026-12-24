@@ -1,5 +1,5 @@
 //! Shared controls use NSH's semantic theme roles and native input behavior.
-use nsh_base::{button as pressable, input, theme};
+use nsh_base::{button as pressable, input, progress, theme};
 use nsh_core::{
     canvas::{LineCap, LineJoin},
     color::rgb,
@@ -214,6 +214,24 @@ pub(crate) fn brand() -> View {
         .child(heading("LANSync").text_2xl().letter_spacing(px(-0.85)))
 }
 
+/// A bar on the accent color. Its value is a percentage.
+pub(crate) fn progress_bar(percent: impl Fn() -> f32 + 'static) -> impl IntoElement {
+    progress()
+        .value(percent)
+        .accessibility_label("Sync progress")
+        .max_w(px(420.0))
+        .track_style(|s| {
+            s.rounded_full()
+                .overflow_hidden()
+                .bg(move || theme().accent_foreground.opacity(0.2))
+        })
+        .indicator_style(|s| {
+            s.h(px(8.0))
+                .rounded_full()
+                .bg(move || theme().accent_foreground)
+        })
+}
+
 pub(crate) fn wide() -> bool {
     window().width >= px(660.0)
 }
@@ -222,6 +240,7 @@ pub(crate) fn hero(
     section: Option<&'static str>,
     title: impl IntoReactive<SharedString>,
     description: impl IntoReactive<SharedString>,
+    progress: Option<AnyElement>,
     action: Option<AnyElement>,
 ) -> View {
     let mut copy = view().flex_1().min_w(px(0.0)).gap_3();
@@ -248,7 +267,8 @@ pub(crate) fn hero(
                 .text_base()
                 .max_w(px(420.0))
                 .text_color(move || theme().accent_foreground.opacity(0.86)),
-        );
+        )
+        .child(progress);
     if let Some(action) = action {
         copy = copy.child(actions().child(action));
     }

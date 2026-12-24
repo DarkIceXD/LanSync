@@ -4,6 +4,7 @@ use crate::{
     control::{Control, Event},
     files::{Changing, Incoming, Tree},
     model::{Entry, Manifest, digest},
+    progress::Meter,
     store::Store,
     wire::{CHUNK, Channel},
 };
@@ -20,7 +21,7 @@ struct Receipt {
     entry: Entry,
 }
 
-fn send_bytes(ch: &mut Channel, tree: &Tree, path: &str) -> Result<()> {
+fn send_bytes(ch: &mut Channel, tree: &Tree, path: &str, meter: &mut Meter) -> Result<()> {
     let mut file = match tree.read(path) {
         // Deleted since the scan. The peer declines a file without its content.
         Err(e)
@@ -38,6 +39,7 @@ fn send_bytes(ch: &mut Channel, tree: &Tree, path: &str) -> Result<()> {
             break;
         }
         ch.send(&buf[..n])?;
+        meter.add(n);
     }
     ch.send(&[])
 }
@@ -46,6 +48,7 @@ fn receive_bytes<'a>(
     tree: &'a Tree,
     path: &str,
     hash: &str,
+    meter: &mut Meter,
 ) -> Result<Incoming<'a>> {
     let mut incoming = tree.incoming(path)?;
     let mut received = Xxh3::new();
@@ -57,9 +60,37 @@ fn receive_bytes<'a>(
         ensure!(bytes.len() <= CHUNK, "invalid file chunk");
         incoming.file.write_all(bytes)?;
         received.update(bytes);
+        meter.add(bytes.len());
     }
     ensure!(digest(&received) == hash, Changing);
     Ok(incoming)
+}
+
+// The smaller digest keeps the original name. An edit beats a concurrent
+// deletion. Neither rule depends on connection direction or wall time.
+fn keeps_local(here: &Entry, there: &Entry) -> bool {
+    there.hash.is_none() || (here.hash.is_some() && here.hash < there.hash)
+}
+
+/// The files whose content `execute` will send if none of them change.
+pub(super) fn outgoing<'a>(
+    index: &'a Manifest,
+    remote: &'a Manifest,
+    copies: &'a Copies,
+) -> impl Iterator<Item = &'a str> {
+    pairs(index, remote).filter_map(|(path, here, there)| {
+        let sends = here.hash.is_some()
+            && !copies.reserved.contains(path)
+            && match decide(here, there) {
+                Action::Send => true,
+                Action::Resolve => match copies.by_original.get(path) {
+                    Some(copy) => keeps_local(here, there) || !copy.remote_exists,
+                    None => there.hash.is_none(),
+                },
+                _ => false,
+            };
+        sends.then_some(path)
+    })
 }
 
 pub(super) struct Executor<'a> {
@@ -67,6 +98,7 @@ pub(super) struct Executor<'a> {
     pub tree: &'a Tree<'a>,
     pub store: &'a Store,
     pub control: &'a Control,
+    pub meter: Meter<'a>,
 }
 
 impl Executor<'_> {
@@ -137,9 +169,7 @@ impl Executor<'_> {
         copy: Option<&CopyPlan>,
         updates: &mut Manifest,
     ) -> Result<()> {
-        // The smaller digest keeps the original name. An edit beats a concurrent
-        // deletion. Neither rule depends on connection direction or wall time.
-        let keep_local = there.hash.is_none() || (here.hash.is_some() && here.hash < there.hash);
+        let keep_local = keeps_local(here, there);
         let original = Entry {
             hash: if keep_local { &here.hash } else { &there.hash }.clone(),
             clock: here.clock.join(&there.clock),
@@ -208,7 +238,7 @@ impl Executor<'_> {
             entry: source.clone(),
         };
         if source.hash.is_some() {
-            send_bytes(self.ch, self.tree, from)?;
+            send_bytes(self.ch, self.tree, from, &mut self.meter)?;
         }
         let Some(answer) = self.ch.read_json::<Option<Receipt>>()? else {
             self.skipped(path);
@@ -262,7 +292,7 @@ impl Executor<'_> {
     ) -> Result<()> {
         match source.hash.as_deref() {
             Some(hash) => {
-                let incoming = receive_bytes(self.ch, self.tree, path, hash)?;
+                let incoming = receive_bytes(self.ch, self.tree, path, hash, &mut self.meter)?;
                 let sibling = preserve.map(|c| c.name.rsplit('/').next().unwrap());
                 incoming.commit(previous, sibling)?;
                 if let Some(copy) = preserve {
@@ -273,6 +303,71 @@ impl Executor<'_> {
                 .tree
                 .discard(path, previous.context("missing previous digest")?)?,
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::conflict::reserve;
+    use super::*;
+    use crate::model;
+
+    #[test]
+    fn both_peers_know_which_files_they_will_send() -> Result<()> {
+        let [small, large] = ["a", "b"].map(|digit| digit.repeat(32));
+        let manifest = |device, rows: [(&str, Option<&String>); 3]| -> Manifest {
+            rows.into_iter()
+                .map(|(path, hash)| {
+                    let hash = hash.map(String::as_str);
+                    (path.to_owned(), model::entry(&[(device, 1)], hash))
+                })
+                .collect()
+        };
+        let mut here = manifest(
+            "x",
+            [
+                ("both", Some(&small)),
+                ("deleted", Some(&small)),
+                ("mine", Some(&small)),
+            ],
+        );
+        let there = manifest(
+            "y",
+            [
+                ("both", Some(&large)),
+                ("deleted", None),
+                ("theirs", Some(&large)),
+            ],
+        );
+        let sent = |here: &Manifest, free| -> Result<[Vec<String>; 2]> {
+            let plan = |local, remote| -> Result<Vec<String>> {
+                let copies = reserve(local, remote, |_| Ok(free))?;
+                Ok(outgoing(local, remote, &copies)
+                    .map(str::to_owned)
+                    .collect())
+            };
+            Ok([plan(here, &there)?, plan(&there, here)?])
+        };
+        assert_eq!(
+            sent(&here, true)?,
+            [vec!["both", "deleted", "mine"], vec!["both", "theirs"]]
+        );
+        // Without a name for the copy, the conflict stays as it is.
+        assert_eq!(
+            sent(&here, false)?,
+            [vec!["deleted", "mine"], vec!["theirs"]]
+        );
+        // An interrupted round already delivered the copy.
+        let copy = reserve(&here, &there, |_| Ok(true))?
+            .by_original
+            .remove("both")
+            .unwrap();
+        here.insert(copy.name, copy.entry);
+        assert_eq!(
+            sent(&here, true)?,
+            [vec!["both", "deleted", "mine"], vec!["theirs"]]
+        );
         Ok(())
     }
 }

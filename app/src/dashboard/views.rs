@@ -87,6 +87,7 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                             "Pair a device",
                             "Sync a folder with another device on your local network.",
                             None,
+                            None,
                         )
                     });
                     let details = view()
@@ -219,6 +220,7 @@ fn status(s: Dashboard) -> impl IntoElement {
             };
             match s.live.with(|l| (l.status, l.failure.clone())) {
                 (Status::Failed, failure) if !failure.is_empty() => return failure,
+                (Status::Syncing(progress), _) => return progress.to_string(),
                 (Status::Synced { conflicts }, _) if conflicts > 0 => {
                     return format!(
                         "{conflicts} {} not synced. See Recent activity, rename one version, and it will sync again.",
@@ -244,6 +246,20 @@ fn status(s: Dashboard) -> impl IntoElement {
             });
             label
         },
+        Some(
+            when(
+                move || s.live.with(|l| matches!(l.status, Status::Syncing(_))),
+                move || {
+                    ui::progress_bar(move || {
+                        s.live.with(|l| match l.status {
+                            Status::Syncing(progress) => progress.percent(),
+                            _ => 0.0,
+                        })
+                    })
+                },
+            )
+            .into_element(),
+        ),
         Some(
             ui::button(
                 move || {

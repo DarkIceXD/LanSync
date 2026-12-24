@@ -1,4 +1,5 @@
 //! What a run shares with the program that started it.
+use crate::progress::Progress;
 use anyhow::{Result, ensure};
 use std::{
     fmt,
@@ -42,6 +43,8 @@ pub enum Event {
         path: String,
     },
     Warning(String),
+    /// Repeats while a round transfers files.
+    Progress(Progress),
     /// Timings and transfer sizes of a round, for benchmarks.
     Stats(serde_json::Value),
 }
@@ -72,6 +75,7 @@ impl fmt::Display for Event {
             Self::Received { path } => write!(f, "Received {path:?}."),
             Self::Removed { path } => write!(f, "Removed {path:?}."),
             Self::Warning(message) => f.write_str(message),
+            Self::Progress(progress) => write!(f, "Syncing {progress}."),
             Self::Stats(stats) => write!(f, "stats {stats}"),
         }
     }

@@ -475,6 +475,12 @@ impl<'a> Tree<'a> {
         unreachable!()
     }
 
+    /// The size of a file when it was last scanned. Others count as empty.
+    pub fn size(&self, path: &str) -> u64 {
+        let observed = self.observed.borrow();
+        observed.get(path).map_or(0, |o| o.revision.2)
+    }
+
     fn digest(&self, path: &str, file: &File, bytes: &mut u64) -> Result<String> {
         let revision = revision(file)?;
         let now = Instant::now();

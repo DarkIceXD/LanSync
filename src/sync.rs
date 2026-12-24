@@ -9,6 +9,7 @@ use crate::{
     files::{Scan, Tree},
     model::{MAX_PATHS, Manifest},
     profile::{Config, Membership, Role},
+    progress::Meter,
     store::Store,
     wire::{Channel, Peer, Side},
 };
@@ -144,8 +145,12 @@ pub fn sync(
         Ok(free && peer_free)
     })?;
     let size = copies.additional + plan::projected_size(&index, &remote);
-    ch.write_json(&size)?;
-    check_capacity(size, ch.read_json()?, MAX_PATHS)?;
+    let outgoing: u64 = execute::outgoing(&index, &remote, &copies)
+        .map(|path| tree.size(path))
+        .sum();
+    ch.write_json(&(size, outgoing))?;
+    let (remote_size, incoming): (usize, u64) = ch.read_json()?;
+    check_capacity(size, remote_size, MAX_PATHS)?;
 
     let ready = Instant::now();
     let conflicts = execute::Executor {
@@ -153,6 +158,7 @@ pub fn sync(
         tree,
         store,
         control,
+        meter: Meter::new(control, outgoing.saturating_add(incoming)),
     }
     .execute(index, &remote, &copies)?;
     ch.write_json(&"complete")?;

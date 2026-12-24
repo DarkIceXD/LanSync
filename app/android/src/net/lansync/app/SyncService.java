@@ -34,7 +34,7 @@ public final class SyncService extends Service {
 
   @Override public int onStartCommand(Intent intent, int flags, int startId) {
     boolean stopping = intent != null && STOP.equals(intent.getAction());
-    startForeground(NOTICE, notification(stopping ? "Stopping sync" : "Starting sync"));
+    startForeground(NOTICE, notification(stopping ? "Stopping sync" : "Starting sync", -1));
     if (stopping) stop();
     worker.execute(() -> {
       PowerManager.WakeLock wake = getSystemService(PowerManager.class)
@@ -56,25 +56,26 @@ public final class SyncService extends Service {
     return START_NOT_STICKY;
   }
 
-  /** Rust calls this when the status changes. */
-  private void show(String status) {
-    getSystemService(NotificationManager.class).notify(NOTICE, notification(status));
+  /** Rust calls this when the status changes. The percentage is negative without a transfer. */
+  private void show(String status, int percent) {
+    getSystemService(NotificationManager.class).notify(NOTICE, notification(status, percent));
   }
 
-  private Notification notification(String status) {
+  private Notification notification(String status, int percent) {
     PendingIntent open = PendingIntent.getActivity(this, 0,
         getPackageManager().getLaunchIntentForPackage(getPackageName()), PendingIntent.FLAG_IMMUTABLE);
     PendingIntent pause = PendingIntent.getService(this, 0,
         new Intent(this, SyncService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
-    return new Notification.Builder(this, CHANNEL)
+    Notification.Builder notice = new Notification.Builder(this, CHANNEL)
         .setSmallIcon(getResources().getIdentifier("sync_status", "drawable", getPackageName()))
         .setContentTitle("LANSync")
         .setContentText(status)
         .setContentIntent(open)
         .setOnlyAlertOnce(true)
         .setOngoing(true)
-        .addAction(new Notification.Action.Builder(null, "Pause", pause).build())
-        .build();
+        .addAction(new Notification.Action.Builder(null, "Pause", pause).build());
+    if (percent >= 0) notice.setProgress(100, percent, false);
+    return notice.build();
   }
 
   @Override public void onDestroy() {

@@ -1,11 +1,12 @@
 //! The sync engine as the window sees it: at most one run, its status and its log.
 use anyhow::{Error, Result, ensure};
 use chrono::Local;
-use lansync::{Control, Event, Options, Profile, Store};
+use lansync::{Control, Event, Options, Profile, Progress, Store};
 use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,6 +16,7 @@ pub enum Status {
     Starting,
     Waiting,
     Reconnecting,
+    Syncing(Progress),
     Synced {
         conflicts: usize,
     },
@@ -33,6 +35,7 @@ impl Status {
             Self::Starting => "Starting sync",
             Self::Waiting => "Waiting for peer",
             Self::Reconnecting => "Waiting to reconnect",
+            Self::Syncing(_) => "Syncing",
             Self::Synced { conflicts: 0 } => "Peer synced",
             Self::Synced { .. } => "Conflicts need attention",
             Self::Stopping => "Stopping sync",
@@ -61,9 +64,12 @@ pub fn sentence(error: &Error) -> String {
         .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
+const STALLED: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 struct Run {
     live: Live,
+    progressed: Option<Instant>,
     control: Option<Arc<Control>>,
 }
 
@@ -85,7 +91,15 @@ impl Session {
     }
 
     pub fn live(&self) -> Live {
-        self.lock().live.clone()
+        let run = self.lock();
+        let mut live = run.live.clone();
+        // A stalled transfer reports nothing, so its last speed must expire.
+        if let Status::Syncing(progress) = &mut live.status
+            && run.progressed.is_some_and(|at| at.elapsed() > STALLED)
+        {
+            progress.speed = 0;
+        }
+        live
     }
 
     pub fn profile(&self) -> Result<Option<Profile>> {
@@ -155,7 +169,11 @@ impl Session {
 
     // Returns the status if the event changed it.
     fn record(&self, event: &Event) -> Option<Status> {
-        let live = &mut self.lock().live;
+        let mut run = self.lock();
+        if let Event::Progress(_) = event {
+            run.progressed = Some(Instant::now());
+        }
+        let live = &mut run.live;
         let status = match event {
             Event::Stats(_) => return None,
             Event::RoundCompleted { conflicts } => {
@@ -165,6 +183,7 @@ impl Session {
                     conflicts: *conflicts,
                 }
             }
+            Event::Progress(progress) => Status::Syncing(*progress),
             Event::Listening { .. } => Status::Waiting,
             Event::RetryScheduled { .. } | Event::SessionEnded { .. } => Status::Reconnecting,
             _ => live.status,
@@ -172,7 +191,7 @@ impl Session {
         if let Event::Paired { .. } = event {
             live.paired += 1;
         }
-        if !matches!(event, Event::RoundCompleted { .. }) {
+        if !matches!(event, Event::RoundCompleted { .. } | Event::Progress(_)) {
             live.activity
                 .push_front(format!("{}   {event}", Local::now().format("%H:%M:%S")));
             live.activity.truncate(30);

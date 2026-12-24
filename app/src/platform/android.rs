@@ -1,6 +1,9 @@
 //! Folders, clipboard and background work on Android, through `Platform.java`
 //! and `SyncService.java`.
-use crate::{SESSION, session::Session};
+use crate::{
+    SESSION,
+    session::{Session, Status},
+};
 use anyhow::{Context, Error, Result, anyhow};
 use nsh::{
     activity::{ActivityError, ActivityResult, RESULT_OK, start_for_result},
@@ -197,12 +200,16 @@ extern "system" fn Java_net_lansync_app_SyncService_sync(env: JNIEnv, service: J
     };
     session.run(move |status| {
         let _ = nsh::with_env(|env| {
-            let label = env.new_string(status.label())?;
+            let (text, percent) = match status {
+                Status::Syncing(progress) => (progress.to_string(), progress.percent() as i32),
+                _ => (status.label().to_owned(), -1),
+            };
+            let text = env.new_string(text)?;
             env.call_method(
                 &service,
                 "show",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&label)],
+                "(Ljava/lang/String;I)V",
+                &[JValue::Object(&text), JValue::Int(percent)],
             )?;
             Ok(())
         });

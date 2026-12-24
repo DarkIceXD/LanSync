@@ -10,7 +10,9 @@ use nsh_testing::{DialogAnswer, Headless};
 use session::Status;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +31,7 @@ fn root() -> Root {
 }
 
 // Pairs one device with the running session and syncs it once.
-fn sync_guest(folder: &Path, code: &str, port: u16) -> PathBuf {
+fn sync_guest(folder: &Path, code: &str, port: u16) {
     let store = Store::open(&folder.with_extension("state")).unwrap();
     store.join(folder, code).unwrap();
     let options = Options {
@@ -38,7 +40,30 @@ fn sync_guest(folder: &Path, code: &str, port: u16) -> PathBuf {
         ..Options::default()
     };
     assert_eq!(run(&store, options, &Control::new(|_| ())).unwrap(), 0);
-    folder.to_owned()
+}
+
+// Forwards one connection to the port at about 2 MB/s in each direction.
+fn slow_link(port: u16) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let link = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let near = listener.accept().unwrap().0;
+        let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let back = (far.try_clone().unwrap(), near.try_clone().unwrap());
+        for (mut from, mut to) in [(near, far), back] {
+            thread::spawn(move || {
+                let mut buffer = [0; 32 * 1024];
+                while let Ok(size @ 1..) = from.read(&mut buffer) {
+                    thread::sleep(Duration::from_millis(15));
+                    if to.write_all(&buffer[..size]).is_err() {
+                        break;
+                    }
+                }
+                let _ = to.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    link
 }
 
 fn port(session: &Session) -> u16 {
@@ -79,13 +104,24 @@ fn desktop_pairing_sync_and_window_lifecycle() {
         assert_eq!(invitation == code, count == 1);
         app.press("Start sync").unwrap();
         app.wait_for("Waiting for peer").unwrap();
-        let guest = sync_guest(
-            &dir.path().join(format!("guest-{count}")),
-            &invitation,
-            port(&session),
-        );
+        let guest = dir.path().join(format!("guest-{count}"));
+        if count == 1 {
+            fs::create_dir(&guest).unwrap();
+            fs::write(guest.join("video"), vec![7; 6_000_000]).unwrap();
+            let link = slow_link(port(&session));
+            let (guest, code) = (guest.clone(), invitation.clone());
+            let transfer = thread::spawn(move || sync_guest(&guest, &code, link));
+            app.wait_for("Syncing").unwrap();
+            assert!(app.screen().matches("role:progressbar").unwrap());
+            let shown = app.screen().texts().join("\n");
+            assert!(shown.contains(" of 6.0 MB · "), "{shown}");
+            transfer.join().unwrap();
+        } else {
+            sync_guest(&guest, &invitation, port(&session));
+        }
         assert_eq!(fs::read_to_string(guest.join("notes")).unwrap(), "shared");
         app.wait_for("Peer synced").unwrap();
+        assert!(!app.screen().matches("role:progressbar").unwrap());
         app.wait_for("Add device").unwrap();
         assert!(!app.screen().shows(&invitation));
         if count == 2 {

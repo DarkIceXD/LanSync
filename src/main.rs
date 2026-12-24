@@ -88,6 +88,7 @@ fn app() -> Result<usize> {
                 if match event {
                     Event::RoundCompleted { .. } => report,
                     Event::Stats(_) => stats,
+                    Event::Progress(_) => false,
                     _ => true,
                 } {
                     eprintln!("{event}");
