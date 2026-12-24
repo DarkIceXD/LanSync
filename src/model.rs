@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use xxhash_rust::xxh3::Xxh3;
 
 pub const MAX_PATHS: usize = 100_000;
 
@@ -33,7 +34,7 @@ impl Clock {
             && self
                 .0
                 .iter()
-                .all(|(id, count)| *count > 0 && valid_hash(id))
+                .all(|(id, count)| *count > 0 && valid_hex(id, 64))
     }
 }
 
@@ -52,8 +53,18 @@ pub static MISSING: Entry = Entry {
 
 pub type Manifest = BTreeMap<String, Entry>;
 
+fn valid_hex(text: &str, len: usize) -> bool {
+    text.len() == len && HEXLOWER.decode(text.as_bytes()).is_ok()
+}
+
+/// The digest that identifies a file's content. XXH3 is chosen for speed. It
+/// rules out accidental collisions, but not files crafted to share a digest.
+pub fn digest(content: &Xxh3) -> String {
+    format!("{:032x}", content.digest128())
+}
+
 pub fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64 && HEXLOWER.decode(hash.as_bytes()).is_ok()
+    valid_hex(hash, 32)
 }
 
 #[cfg(test)]

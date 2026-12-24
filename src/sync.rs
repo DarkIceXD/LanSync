@@ -6,7 +6,7 @@ mod plan;
 
 use crate::{
     control::{Control, Event},
-    files::Tree,
+    files::{Scan, Tree},
     model::{MAX_PATHS, Manifest},
     profile::{Config, Membership, Role},
     store::Store,
@@ -92,16 +92,29 @@ pub fn sync(
     let id = HEXLOWER.encode(&config.identity());
     let recovering = config.generation != tree.generation;
     let started = Instant::now();
-    let (found, scanned_bytes) = tree.scan()?;
+    let Scan {
+        files: mut found,
+        changing,
+        hashed_bytes: scanned_bytes,
+    } = tree.scan()?;
+    if let Some(path) = changing.first() {
+        control.emit(Event::Warning(format!(
+            "Skipped {} file(s) that are still being written, such as {path:?}. They sync once they stop changing.",
+            changing.len()
+        )));
+    }
     let scanned = Instant::now();
     let previous = store.recover_and_checkpoint()?;
     for (path, entry) in &previous {
-        if !found.contains_key(path) && entry.hash.is_some() {
-            ensure!(
-                tree.absent(path)
-                    .with_context(|| format!("checking missing file {path:?}"))?,
-                "folder changed during scan"
-            );
+        if let Some(hash) = &entry.hash
+            && !found.contains_key(path)
+            && !tree
+                .absent(path)
+                .with_context(|| format!("checking missing file {path:?}"))?
+        {
+            ensure!(changing.contains(path), "folder changed during scan");
+            // Neither deleted nor ready. Its last version stands until it is.
+            found.insert(path.clone(), hash.clone());
         }
     }
     let (index, changed) = plan::observe(previous, found, recovering, &id)?;

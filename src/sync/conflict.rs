@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn sibling_names_fit_utf8_paths_and_keep_extensions() {
-        let hash = "a".repeat(64);
+        let hash = "a".repeat(32);
         for (path, expected) in [
             ("docs/.env", "docs/.env (conflict-aaaaaaaaaaaa)"),
             ("x.tar.gz", "x.tar (conflict-aaaaaaaaaaaa).gz"),
@@ -120,9 +120,9 @@ mod tests {
         let second = format!("{}2.txt", "a".repeat(240));
         let mut a = Manifest::new();
         let mut b = Manifest::new();
-        let hash = "b".repeat(64);
+        let hash = "b".repeat(32);
         for name in [&first, &second] {
-            a.insert(name.clone(), entry(&[("a", 1)], Some(&"a".repeat(64))));
+            a.insert(name.clone(), entry(&[("a", 1)], Some(&"a".repeat(32))));
             b.insert(name.clone(), entry(&[("b", 1)], Some(&hash)));
         }
         let deleted = sibling(&first, &hash, 1).unwrap();

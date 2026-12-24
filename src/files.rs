@@ -2,19 +2,18 @@
 //! A displaced file stays recoverable until its replacement is durable.
 use crate::{
     control::{Control, Event},
-    model::{MAX_PATHS, valid_hash},
+    model::{MAX_PATHS, digest, valid_hash},
 };
 use anyhow::{Context, Result, bail, ensure};
-use data_encoding::HEXLOWER;
 use rand::random;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use rustix::path::Arg;
-use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    fmt,
     fs::{self, File},
     io::{self, Read, Write},
     os::fd::{AsFd, OwnedFd},
@@ -22,6 +21,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use xxhash_rust::xxh3::Xxh3;
 
 const WORK: &str = ".lansync-work";
 const MARKER: &[u8] = b"lansync-dir-v1\n";
@@ -84,6 +84,17 @@ fn names(dir: &File) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Another program is still writing the file. It can sync once that is done.
+#[derive(Debug)]
+pub struct Changing;
+
+impl fmt::Display for Changing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("another program is still changing the file")
+    }
+}
+impl std::error::Error for Changing {}
+
 type Revision = (u64, u64, u64, i64, i64);
 
 fn revision(file: &File) -> io::Result<Revision> {
@@ -92,7 +103,7 @@ fn revision(file: &File) -> io::Result<Revision> {
 }
 fn hash_file(mut file: &File, control: &Control) -> Result<String> {
     let before = revision(file)?;
-    let mut hash = Sha256::new();
+    let mut hash = Xxh3::new();
     let mut buf = [0; 65536];
     loop {
         control.check()?;
@@ -102,8 +113,8 @@ fn hash_file(mut file: &File, control: &Control) -> Result<String> {
         }
         hash.update(&buf[..n]);
     }
-    ensure!(revision(file)? == before, "file changed while hashing");
-    Ok(HEXLOWER.encode(&hash.finalize()))
+    ensure!(revision(file)? == before, Changing);
+    Ok(digest(&hash))
 }
 
 // A digest that outlives its scan, so idle rounds need not read every file.
@@ -287,6 +298,7 @@ fn android_folder_lock(
     file_lock: rustix::io::Result<OwnedFd>,
     id: [u8; 16],
 ) -> rustix::io::Result<OwnedFd> {
+    use data_encoding::HEXLOWER;
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, socket_with};
 
     match file_lock {
@@ -306,6 +318,15 @@ fn android_folder_lock(
     )?;
     bind(&socket, &address)?;
     Ok(socket)
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Scan {
+    /// The digest of each file.
+    pub files: BTreeMap<String, String>,
+    /// Files without a digest, as they changed while they were read.
+    pub changing: BTreeSet<String>,
+    pub hashed_bytes: u64,
 }
 
 pub struct Tree<'a> {
@@ -464,10 +485,7 @@ impl<'a> Tree<'a> {
         }
         let since = known.map_or(now, |o| o.since);
         let hash = hash_file(file, self.control)?;
-        ensure!(
-            self::revision(file)? == revision,
-            "file changed while hashing"
-        );
+        ensure!(self::revision(file)? == revision, Changing);
         *bytes = bytes.saturating_add(revision.2);
         observed.insert(
             path.to_owned(),
@@ -481,9 +499,9 @@ impl<'a> Tree<'a> {
         Ok(hash)
     }
 
-    pub fn scan(&self) -> Result<(BTreeMap<String, String>, u64)> {
-        let mut bytes = 0u64;
-        let mut files = BTreeMap::new();
+    // One busy file must not hold up the others, so it is only reported.
+    pub fn scan(&self) -> Result<Scan> {
+        let mut scan = Scan::default();
         let mut directories = vec![String::new()];
         while let Some(prefix) = directories.pop() {
             self.control.check()?;
@@ -518,16 +536,27 @@ impl<'a> Tree<'a> {
                     format!("{prefix}/{name}")
                 };
                 check_path(&path)?;
-                let stat = at::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+                let stat = match at::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => continue, // Moved or deleted since it was listed.
+                    result => result?,
+                };
                 match FileType::from_raw_mode(stat.st_mode) {
                     FileType::Directory => directories.push(path),
                     FileType::RegularFile => {
-                        ensure!(files.len() < MAX_PATHS, "too many files");
-                        let hash = regular(&dir, &name)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|file| self.digest(&path, &file, &mut bytes))
-                            .with_context(|| format!("reading {path:?}"))?;
-                        files.insert(path, hash);
+                        ensure!(scan.files.len() < MAX_PATHS, "too many files");
+                        let file = match regular(&dir, &name) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            result => result.with_context(|| format!("reading {path:?}"))?,
+                        };
+                        match self.digest(&path, &file, &mut scan.hashed_bytes) {
+                            Ok(hash) => {
+                                scan.files.insert(path, hash);
+                            }
+                            Err(e) if e.is::<Changing>() => {
+                                scan.changing.insert(path);
+                            }
+                            Err(e) => return Err(e.context(format!("reading {path:?}"))),
+                        }
                     }
                     _ => (),
                 }
@@ -535,8 +564,8 @@ impl<'a> Tree<'a> {
         }
         self.observed
             .borrow_mut()
-            .retain(|path, _| files.contains_key(path));
-        Ok((files, bytes))
+            .retain(|path, _| scan.files.contains_key(path));
+        Ok(scan)
     }
     pub fn incoming(&self, path: &str) -> Result<Incoming<'a>> {
         let (parent, name) = self.parent(path, true)?;
@@ -588,7 +617,7 @@ fn claim(
         result => {
             restore(&saved, parent, name, control)?;
             result?;
-            bail!("local file {name:?} changed during transfer; kept the new contents")
+            bail!(Changing)
         }
     }
 }
@@ -598,6 +627,13 @@ pub struct Incoming<'a> {
     work: File,
     name: String,
     pub file: File,
+}
+// A declined file must not block the next one for the same folder. Once
+// committed, there is nothing left to remove.
+impl Drop for Incoming<'_> {
+    fn drop(&mut self) {
+        let _ = at::unlinkat(&self.work, "incoming", AtFlags::empty());
+    }
 }
 impl Incoming<'_> {
     pub fn commit(self, previous: Option<&str>, preserve_as: Option<&str>) -> Result<()> {
@@ -616,13 +652,17 @@ impl Incoming<'_> {
             if let Some(saved) = saved {
                 restore(&saved, &self.parent, &self.name, self.control)?;
             }
-            let blocked = at::statat(&self.parent, &*self.name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory);
-            ensure!(
-                !blocked,
-                "a folder named {:?} is in the way; move or delete it, then sync again",
-                self.name
-            );
+            match at::statat(&self.parent, &*self.name, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|s| FileType::from_raw_mode(s.st_mode))
+            {
+                Ok(FileType::Directory) => bail!(
+                    "a folder named {:?} is in the way; move or delete it, then sync again",
+                    self.name
+                ),
+                // The next scan finds this new file and compares both versions.
+                Ok(FileType::RegularFile) if e == Errno::EXIST => bail!(Changing),
+                _ => (),
+            }
             return Err(e).context("installing received file without overwriting a new local file");
         }
         self.parent.sync_all()?;
@@ -708,10 +748,11 @@ mod tests {
         let control = Control::new(|_| ());
         let tree = Tree::open(root.path(), id, &control)?;
         fs::write(root.path().join("item"), "original")?;
-        let (first, bytes) = tree.scan()?;
+        let scan = || tree.scan().map(|s| (s.files, s.hashed_bytes));
+        let (first, bytes) = scan()?;
         assert_eq!(bytes, 8);
         // A recent change may still hide a second one, so it is read again.
-        assert_eq!(tree.scan()?, (first.clone(), 8));
+        assert_eq!(scan()?, (first.clone(), 8));
         let rewind = |since: u64, hashed: u64| {
             let mut observed = tree.observed.borrow_mut();
             let item = observed.get_mut("item").unwrap();
@@ -720,16 +761,16 @@ mod tests {
             item.hashed = now - Duration::from_secs(hashed);
         };
         rewind(61, 0);
-        assert_eq!(tree.scan()?, (first.clone(), 0));
+        assert_eq!(scan()?, (first.clone(), 0));
         rewind(700, 601);
-        assert_eq!(tree.scan()?, (first.clone(), 8));
+        assert_eq!(scan()?, (first.clone(), 8));
         rewind(61, 0);
         fs::write(root.path().join("item"), "modified")?;
-        let (second, bytes) = tree.scan()?;
+        let (second, bytes) = scan()?;
         assert_eq!(bytes, 8);
         assert_ne!(first, second);
         fs::remove_file(root.path().join("item"))?;
-        assert_eq!(tree.scan()?.0, BTreeMap::new());
+        assert_eq!(scan()?.0, BTreeMap::new());
         assert!(tree.observed.borrow().is_empty());
         Ok(())
     }
@@ -743,10 +784,10 @@ mod tests {
         let mut incoming = tree.incoming("album/photo")?;
         incoming.file.write_all(b"data")?;
         incoming.commit(None, None)?;
-        let (files, _) = tree.scan()?;
+        let files = tree.scan()?.files;
         tree.discard("album/photo", &files["album/photo"])?;
         assert!(fs::remove_dir(root.path().join("album")).is_err());
-        assert!(tree.scan()?.0.is_empty());
+        assert!(tree.scan()?.files.is_empty());
         fs::remove_dir(root.path().join("album"))?;
         assert!(root.path().join(WORK).is_dir());
         Ok(())
@@ -767,7 +808,7 @@ mod tests {
         let _saved = claim(&tree.dir, &work, "item", &hash, &control)?;
         // Model a process stopping after capture, then an editor reusing the name.
         fs::write(&item, "new")?;
-        let (files, _) = tree.scan()?;
+        let files = tree.scan()?.files;
         assert_eq!(fs::read(&item)?, b"new");
         assert!(
             files
@@ -785,7 +826,7 @@ mod tests {
         let control = Control::new(|_| ());
         let tree = Tree::open(root.path(), id, &control)?;
         fs::write(root.path().join("item"), "original")?;
-        let (files, _) = tree.scan()?;
+        let files = tree.scan()?.files;
         control.stop();
         assert!(tree.scan().is_err());
         assert!(tree.discard("item", &files["item"]).is_err());

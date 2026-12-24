@@ -27,6 +27,7 @@ Android syncs in the background. On Linux, closing the window stops sync.
 
 - **Edited on two devices:** Both versions are kept, one as `name (conflict-…).ext`.
 - **Edited on one, deleted on another:** The edited file is restored.
+- **Still being written:** The file syncs once it stops changing. Others don't wait for it.
 - **Not synced:** Empty folders, symbolic links, permissions and other metadata.
 
 Leave `.lansync-work` folders alone; they are needed for recovery. On Linux, keys and history are in `~/.local/state/lansync`.
@@ -40,14 +41,6 @@ lansync run             # both
 ```
 
 The command and the app share one profile, so only one can run at a time. See `lansync --help` for more.
-
-## Upgrade from 0.6
-
-Paired devices stay paired. Adding a device needs 0.7 on both sides.
-
-- **Linux:** Run `sudo apt remove lansync-desktop` if you used the `.deb`, which no longer exists.
-- **Preferred address:** Enter it again under **Connection**.
-- **Android 10 and older:** Shared folders no longer work. Pair again with **LANSync files**.
 
 ## Build
 

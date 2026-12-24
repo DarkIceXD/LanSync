@@ -2,7 +2,7 @@
 import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -18,8 +18,20 @@ import unittest
 BIN = os.environ.get("LANSYNC_BIN", str(Path(__file__).resolve().parents[1] / "target/debug/lansync"))
 
 
-def digest(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+class XXH128(ctypes.Structure):
+    _fields_ = [("low", ctypes.c_uint64), ("high", ctypes.c_uint64)]
+
+
+# The reference implementation, which apt and dnf depend on themselves.
+xxh3 = ctypes.CDLL("libxxhash.so.0").XXH3_128bits
+xxh3.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+xxh3.restype = XXH128
+
+
+def digest(data):
+    data = data.encode() if isinstance(data, str) else data
+    value = xxh3(data, len(data))
+    return f"{value.high:016x}{value.low:016x}"
 
 
 def kept_versions(name, *edits):
@@ -331,7 +343,7 @@ class SyncTests(unittest.TestCase):
                     (self.guest / "entry").write_text("newer edit")
                 return False
 
-            self.intercept(port, edit_after_copy)
+            self.intercept(port, edit_after_copy, status=0)
             self.assert_versions([self.guest], "entry", "newer edit")
             self.assert_versions([self.host], "entry", first, second)
             self.sync(port)
@@ -693,6 +705,94 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(dst.read_bytes(), b"first version")
             self.sync(port)
             self.assertEqual(dst.read_bytes(), b"new version")
+
+    @contextlib.contextmanager
+    def writing(self, path):
+        """Keep appending to a file that takes a moment to read."""
+        done = threading.Event()
+        with open(path, "ab", buffering=0) as file:
+            file.write(bytes(4 << 20))
+
+            def write():
+                while not done.is_set():
+                    file.write(b"more")
+
+            worker = threading.Thread(target=write, daemon=True)
+            worker.start()
+            try:
+                yield
+            finally:
+                done.set()
+                worker.join()
+
+    def test_files_still_being_written_do_not_hold_up_the_others(self):
+        self.configure()
+        (self.guest / "b").write_text("known version")
+        with self.server() as port:
+            self.sync(port)
+            for name in "ad":
+                (self.guest / name).write_text(name)
+            with self.writing(self.guest / "b"), self.writing(self.guest / "c"):
+                result = self.sync(port)
+            self.assertIn('Skipped 2 file(s) that are still being written, such as "b"', result.stderr)
+            self.assertEqual({p.name: p.read_text() for p in self.host.iterdir() if p.is_file()},
+                             {"a": "a", "b": "known version", "d": "d"})
+            self.sync(port)
+            for name in "bc":
+                self.assertEqual((self.host / name).read_bytes(), (self.guest / name).read_bytes())
+
+    def test_files_changed_after_the_scan_are_skipped_until_the_next_round(self):
+        self.configure()
+        first, second = sorted(["one", "two"], key=digest)
+        with self.server() as port:
+            for name in "edited", "removed":
+                (self.host / name).write_text("old")
+            self.sync(port)
+            for name in "a", "edited", "gone", "new here", "z":
+                (self.guest / name).write_text("from guest")
+            (self.guest / "removed").unlink()
+            (self.host / "conflict").write_text(first)
+            (self.guest / "conflict").write_text(second)
+            changed = False
+
+            def change(to_host, _):
+                nonlocal changed
+                if not changed and (self.host / "a").exists():
+                    changed = True
+                    (self.guest / "conflict").write_text("newer edit")
+                    (self.guest / "gone").unlink()
+                    for name in "edited", "new here", "removed":
+                        (self.host / name).write_text("from host")
+                return False
+
+            trace = self.intercept(port, change, status=0)
+            self.assertTrue(changed and trace)
+            self.assertEqual({p.name: p.read_text() for p in self.host.iterdir() if p.is_file()},
+                             {"a": "from guest", "conflict": first, "edited": "from host",
+                              "new here": "from host", "removed": "from host", "z": "from guest"})
+            self.assertEqual((self.guest / "conflict").read_text(), "newer edit")
+            self.sync(port)
+            self.sync(port)
+        folders = [self.host, self.guest]
+        self.assert_versions(folders, "conflict", first, "newer edit")
+        self.assert_versions(folders, "edited", "from guest", "from host")
+        self.assert_versions(folders, "new here", "from guest", "from host")
+        for folder in folders:
+            self.assertEqual((folder / "removed").read_text(), "from host")
+            self.assertFalse((folder / "gone").exists())
+
+    def test_stored_digests_match_the_reference_for_every_size_class(self):
+        self.configure()
+        contents = {str(size): os.urandom(size)
+                    for size in (0, 1, 3, 4, 8, 9, 16, 17, 128, 129, 240, 241, 1024, 65536, 300001)}
+        for name, data in contents.items():
+            (self.guest / name).write_bytes(data)
+        with self.server() as port:
+            self.sync(port)
+        expected = {name: digest(data) for name, data in contents.items()}
+        for side in "host", "guest":
+            index = json.loads((self.base / f"{side}-state/group-index.json").read_bytes())
+            self.assertEqual({name: entry["hash"] for name, entry in index.items()}, expected)
 
     def test_interrupted_incoming_file_keeps_previous_content(self):
         self.configure()
