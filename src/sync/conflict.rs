@@ -1,6 +1,9 @@
 //! Reserve the same sibling names on both peers before any transfer.
 use super::plan::{Action, decide, pairs};
-use crate::model::{Entry, Manifest};
+use crate::{
+    choice::sibling,
+    model::{Clock, Entry, Manifest},
+};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,27 +21,12 @@ pub(super) struct Copies {
     pub additional: usize,
 }
 
-// Keep the final extension when possible. Limits are in bytes, even for UTF-8.
-fn sibling(path: &str, hash: &str, attempt: usize) -> Option<String> {
-    let (parent, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
-    let (stem, ext) = name.split_at(name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()));
-    let suffix = if attempt == 1 {
-        format!(" (conflict-{})", &hash[..12])
-    } else {
-        format!(" (conflict-{}-{attempt})", &hash[..12])
-    };
-    let budget = (4095 - parent.len()).min(255).checked_sub(suffix.len())?;
-    let ext = if ext.len() < budget { ext } else { "" };
-    let mut end = stem.len().min(budget - ext.len());
-    while !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(format!("{parent}{}{suffix}{ext}", &stem[..end]))
-}
-
 pub(super) fn reserve(
     local: &Manifest,
     remote: &Manifest,
+    // Names the device behind the first clock, which is ours or the peer's. Both
+    // peers have to come to the same name.
+    origin: impl Fn(&Clock, &Clock, bool) -> String,
     mut available: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Copies> {
     let mut copies = Copies::default();
@@ -50,9 +38,14 @@ pub(super) fn reserve(
             continue;
         }
         let hash = a.max(b);
+        let device = if a > b {
+            origin(&here.clock, &there.clock, true)
+        } else {
+            origin(&there.clock, &here.clock, false)
+        };
         // Bound the search even if a peer advertises many colliding names.
         for attempt in 1..=100 {
-            let Some(name) = sibling(path, hash, attempt) else {
+            let Some(name) = sibling(path, &device, hash, attempt) else {
                 break;
             };
             let existing = [local.get(&name), remote.get(&name)];
@@ -93,26 +86,7 @@ pub(super) fn reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{files::check_path, model::entry};
-
-    #[test]
-    fn sibling_names_fit_utf8_paths_and_keep_extensions() {
-        let hash = "a".repeat(32);
-        for (path, expected) in [
-            ("docs/.env", "docs/.env (conflict-aaaaaaaaaaaa)"),
-            ("x.tar.gz", "x.tar (conflict-aaaaaaaaaaaa).gz"),
-            ("notes", "notes (conflict-aaaaaaaaaaaa)"),
-        ] {
-            assert_eq!(sibling(path, &hash, 1).unwrap(), expected);
-        }
-        let long = format!("{}.txt", "猫".repeat(83));
-        let copy = sibling(&long, &hash, 2).unwrap();
-        check_path(&copy).unwrap();
-        assert!(copy.starts_with('猫') && copy.ends_with("-2).txt"));
-        let deep = format!("{}x", format!("{}/", "a".repeat(254)).repeat(16));
-        check_path(&deep).unwrap();
-        assert!(sibling(&deep, &hash, 1).is_none());
-    }
+    use crate::model::entry;
 
     #[test]
     fn preserve_tombstones_and_reserve_distinct_truncated_names() -> Result<()> {
@@ -125,19 +99,19 @@ mod tests {
             a.insert(name.clone(), entry(&[("a", 1)], Some(&"a".repeat(32))));
             b.insert(name.clone(), entry(&[("b", 1)], Some(&hash)));
         }
-        let deleted = sibling(&first, &hash, 1).unwrap();
+        let deleted = sibling(&first, "PC", &hash, 1).unwrap();
         a.insert(deleted.clone(), entry(&[("a", 1)], None));
         for (local, remote) in [(&a, &b), (&b, &a)] {
-            let copies = reserve(local, remote, |_| Ok(true))?;
+            let copies = reserve(local, remote, |_, _, _| "PC".into(), |_| Ok(true))?;
             assert_eq!(copies.additional, 2);
             assert!(!copies.reserved.contains(&deleted));
             assert_eq!(
                 copies.by_original[&first].name,
-                sibling(&first, &hash, 2).unwrap()
+                sibling(&first, "PC", &hash, 2).unwrap()
             );
             assert_eq!(
                 copies.by_original[&second].name,
-                sibling(&second, &hash, 3).unwrap()
+                sibling(&second, "PC", &hash, 3).unwrap()
             );
         }
         Ok(())

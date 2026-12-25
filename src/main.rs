@@ -49,6 +49,8 @@ enum Command {
         /// The device's ID as listed by `lansync devices`.
         id: String,
     },
+    /// Sync another folder with the same devices. Run this while sync is stopped. The files of the former folder stay there.
+    ChangeFolder { folder: PathBuf },
     /// Forget this stopped device's pairing and sync history.
     Unpair,
     /// Sync with the available devices on the LAN.
@@ -108,6 +110,7 @@ fn app() -> Result<usize> {
             }
         }
         Command::RemoveDevice { id } => store()?.remove_device(&id)?,
+        Command::ChangeFolder { folder } => store()?.change_folder(&folder)?,
         Command::Unpair => store()?.unpair()?,
         Command::Run {
             port,
@@ -121,7 +124,10 @@ fn app() -> Result<usize> {
                 if match event {
                     Event::RoundCompleted { .. } => report,
                     Event::Stats(_) => stats,
-                    Event::Progress(_) => false,
+                    Event::Progress(_)
+                    | Event::Reachable(_)
+                    | Event::RoundStarted(_)
+                    | Event::Choices(_) => false,
                     _ => true,
                 } {
                     eprintln!("{event}");

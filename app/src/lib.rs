@@ -1,4 +1,5 @@
 //! The LANSync app for Linux and Android.
+mod activity;
 mod artwork;
 mod dashboard;
 #[cfg_attr(target_os = "android", path = "platform/android.rs")]

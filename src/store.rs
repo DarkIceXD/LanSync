@@ -62,9 +62,17 @@ impl Store {
             let name = file.file_name();
             let name = name.to_string_lossy();
             // Older versions also kept an index per invitation and a delivery log.
-            if ["config.", "group-index.", "index.", "index-", "deliveries."]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+            // The app keeps what it shows in a file of its own.
+            if [
+                "config.",
+                "group-index.",
+                "index.",
+                "index-",
+                "deliveries.",
+                "app.",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
                 && [".json", ".log", ".new"]
                     .iter()
                     .any(|suffix| name.ends_with(suffix))

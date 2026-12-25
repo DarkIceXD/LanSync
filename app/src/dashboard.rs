@@ -2,6 +2,7 @@
 mod views;
 
 use crate::{
+    activity::{self, Entry},
     platform,
     session::{Live, Session, Status, sentence},
     ui::{
@@ -11,7 +12,7 @@ use crate::{
     },
 };
 use anyhow::{Error, Result};
-use lansync::{Device, Profile, Store, parse_address};
+use lansync::{Choice, DEFAULT_PORT, Device, Keep, Profile, Store, parse_address};
 use nsh_base::{alert_dialog, dialog, theme};
 use nsh_core::{
     element::{Owner, Stored, blocking, set_interval, stored},
@@ -19,17 +20,20 @@ use nsh_core::{
 };
 use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Editor {
+/// What covers the page.
+#[derive(Clone, PartialEq, Eq)]
+enum Sheet {
     Join,
     Address,
+    Choose(Choice),
 }
 
-impl Editor {
-    fn title(self) -> &'static str {
+impl Sheet {
+    fn title(&self) -> &'static str {
         match self {
             Self::Join => "Enter pairing code",
             Self::Address => "Connection",
+            Self::Choose(_) => "Which version do you want?",
         }
     }
 }
@@ -44,16 +48,12 @@ struct Dashboard {
     loaded: Signal<bool>,
     busy: Signal<bool>,
     error: Signal<String>,
-    editor: Signal<Option<Editor>>,
+    sheet: Signal<Option<Sheet>>,
     draft: Signal<String>,
     copied: Signal<bool>,
 }
 
 impl Dashboard {
-    fn locked(self) -> bool {
-        self.busy.get() || self.live.with(|v| v.status.running())
-    }
-
     fn folder_path(self) -> PathBuf {
         self.profile
             .with(|p| p.as_ref().map(|p| p.folder.clone()))
@@ -79,15 +79,15 @@ impl Dashboard {
             .unwrap_or_default()
     }
 
-    fn edit(self, mode: Option<Editor>) {
+    fn show(self, sheet: Option<Sheet>) {
         self.error.set(String::new());
         let address = self
             .profile
             .with_untracked(|p| p.as_ref().and_then(|p| p.address))
-            .filter(|_| mode == Some(Editor::Address));
+            .filter(|_| sheet == Some(Sheet::Address));
         self.draft
             .set(address.map_or_else(String::new, |address| address.to_string()));
-        self.editor.set(mode);
+        self.sheet.set(sheet);
     }
 
     // A row, button or editor may disappear while its command is running.
@@ -120,37 +120,68 @@ impl Dashboard {
         Ok(())
     }
 
+    async fn open(self) -> Result<()> {
+        self.reload().await?;
+        self.resume().await
+    }
+
+    /// Syncs unless the user paused that.
+    async fn resume(self) -> Result<()> {
+        let session = self.session.get();
+        let paired = self.profile.with_untracked(Option::is_some);
+        if !paired || session.paused() || session.live().status.running() {
+            return Ok(());
+        }
+        let started = platform::start(session).await;
+        self.update_live();
+        started
+    }
+
+    /// Changes the profile. Sync has to stop for that, but goes on afterwards.
     async fn change(
         self,
         change: impl FnOnce(&Store) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let session = self.session.get();
-        blocking(move || session.change(change)).await??;
-        self.reload().await
+        self.act(|session| session.change(change)).await
     }
 
-    fn submit(self, mode: Editor) {
+    async fn act(self, act: impl FnOnce(&Session) -> Result<()> + Send + 'static) -> Result<()> {
+        let session = self.session.get();
+        let done = blocking(move || act(&session)).await?;
+        let resumed = self.open().await;
+        self.update_live();
+        done.and(resumed)
+    }
+
+    /// As `change`, but also ends a pause, during which no device could join.
+    async fn pair(self, change: impl FnOnce(&Store) -> Result<()> + Send + 'static) -> Result<()> {
+        let session = self.session.get();
+        self.change(move |store| {
+            change(store)?;
+            session.unpause()
+        })
+        .await
+    }
+
+    fn submit(self, join: bool) {
         let value = self.draft.get_untracked().trim().to_owned();
-        if self.locked() || (mode == Editor::Join && value.is_empty()) {
+        if self.busy.get_untracked() || (join && value.is_empty()) {
             return;
         }
         self.run(async move {
-            match mode {
-                Editor::Join => {
-                    let folder = self.folder_path();
-                    let name = platform::device_name();
-                    self.change(move |store| store.join(&folder, &name, &value))
-                        .await?;
-                }
-                Editor::Address => {
-                    let address = match value.as_str() {
-                        "" => None,
-                        value => Some(parse_address(value)?),
-                    };
-                    self.change(move |store| store.set_address(address)).await?;
-                }
+            if join {
+                let folder = self.folder_path();
+                let name = platform::device_name();
+                self.pair(move |store| store.join(&folder, &name, &value))
+                    .await?;
+            } else {
+                let address = match value.as_str() {
+                    "" => None,
+                    value => Some(parse_address(value)?),
+                };
+                self.change(move |store| store.set_address(address)).await?;
             }
-            self.edit(None);
+            self.show(None);
             Ok(())
         });
     }
@@ -159,13 +190,13 @@ impl Dashboard {
         self.run(async move {
             let folder = self.folder_path();
             let name = platform::device_name();
-            self.change(move |store| store.invite(&folder, &name).map(drop))
+            self.pair(move |store| store.invite(&folder, &name).map(drop))
                 .await
         });
     }
 
     fn add_device(self) {
-        self.run(self.change(|store| store.add_device().map(drop)));
+        self.run(self.pair(|store| store.add_device().map(drop)));
     }
 
     fn remove_device(self, device: Device) {
@@ -175,6 +206,7 @@ impl Dashboard {
                 &title,
                 "It keeps the files it has, but the devices of this group stop syncing with it as soon as they hear of this. To return, it needs a new code.",
                 "Remove device",
+                true,
             );
             if confirmed.await? {
                 self.change(move |store| store.remove_device(&device.id))
@@ -187,9 +219,10 @@ impl Dashboard {
     fn unpair(self) {
         self.run(async move {
             let confirmed = confirmed(
-                "Set up a new connection?",
-                "This device will forget its paired devices and sync history. Your files stay in the folder. Pairing again needs a new code, and the others list this device until you remove it there.",
-                "Set up again",
+                "Unpair this device?",
+                "It will forget its paired devices and sync history. Your files stay in the folder. Pairing again needs a new code, and the others list this device until you remove it there.",
+                "Unpair",
+                true,
             );
             if confirmed.await? {
                 self.folder.set(self.folder_path());
@@ -202,12 +235,46 @@ impl Dashboard {
         });
     }
 
-    fn folder_action(self) {
+    fn settle(self, choice: Choice, keep: Keep) {
         self.run(async move {
-            if self.profile.with_untracked(Option::is_some) {
-                platform::browse(self.folder_path()).await?;
-            } else if let Some(folder) = platform::choose_folder().await? {
+            self.act(move |session| session.settle(&choice, keep))
+                .await?;
+            self.show(None);
+            Ok(())
+        });
+    }
+
+    fn open_file(self, path: &str) {
+        let file = self.folder_path().join(path);
+        self.run(platform::open_file(file));
+    }
+
+    fn browse(self) {
+        self.run(async move { platform::browse(self.folder_path()).await });
+    }
+
+    fn choose_folder(self) {
+        self.run(async move {
+            let Some(folder) = platform::choose_folder().await? else {
+                return Ok(());
+            };
+            if self.profile.with_untracked(Option::is_none) {
                 self.folder.set(folder);
+                return Ok(());
+            }
+            let description = format!(
+                "{}\n\nThe new folder fills up from your other devices, and they get the files that are already in it. The files in the current folder stay there, but no longer sync.",
+                platform::describe(&folder),
+            );
+            let confirmed = confirmed(
+                "Sync this folder instead?",
+                &description,
+                "Change folder",
+                false,
+            );
+            if folder != self.folder_path() && confirmed.await? {
+                self.act(move |session| session.change_folder(&folder))
+                    .await?;
             }
             Ok(())
         });
@@ -216,14 +283,15 @@ impl Dashboard {
     fn sync(self) {
         let session = self.session.get();
         if session.live().status.running() {
-            session.stop();
+            let paused = session.pause();
+            self.error
+                .set(paused.map_or_else(sentence, |()| String::new()));
             self.update_live();
             return;
         }
         self.run(async move {
-            let started = platform::start(session).await;
-            self.update_live();
-            started
+            session.unpause()?;
+            self.resume().await
         });
     }
 
@@ -243,15 +311,22 @@ impl Dashboard {
     }
 }
 
-async fn confirmed(title: &str, description: &str, action: &str) -> Result<bool> {
-    let answer = alert_dialog()
+async fn confirmed(
+    title: &str,
+    description: &str,
+    action: &str,
+    destructive: bool,
+) -> Result<bool> {
+    let dialog = alert_dialog()
         .title(title.to_owned())
         .description(description.to_owned())
-        .cancel("cancel", "Cancel")
-        .destructive("confirm", action.to_owned())
-        .show()
-        .await
-        .map_err(Error::msg)?;
+        .cancel("cancel", "Cancel");
+    let dialog = if destructive {
+        dialog.destructive("confirm", action.to_owned())
+    } else {
+        dialog.action("confirm", action.to_owned())
+    };
+    let answer = dialog.show().await.map_err(Error::msg)?;
     Ok(answer.action.as_deref() == Some("confirm"))
 }
 
@@ -267,11 +342,11 @@ pub(crate) fn screen(session: Arc<Session>) -> impl IntoElement {
         loaded: signal(false),
         busy: signal(false),
         error: signal(String::new()),
-        editor: signal(None),
+        sheet: signal(None),
         draft: signal(String::new()),
         copied: signal(false),
     };
-    s.run(s.reload());
+    s.run(s.open());
     set_interval(Duration::from_millis(450), move || {
         s.update_live();
         let count = s.live.with_untracked(|l| l.device_changes);

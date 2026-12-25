@@ -19,8 +19,8 @@ const MAX_RECORD: usize = 65535;
 
 // Devices of a group start with this record. Any other first record is the start
 // of an invitation handshake.
-const GROUP: &[u8] = b"lansync/group/4";
-const INVITATION: &[u8] = b"lansync/invitation/5";
+const GROUP: &[u8] = b"lansync/group/5";
+const INVITATION: &[u8] = b"lansync/invitation/6";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -40,7 +40,7 @@ fn link_error(e: io::Error) -> anyhow::Error {
     use io::ErrorKind::*;
     let message = match e.kind() {
         UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted => {
-            "the other device ended the session; check its activity if this repeats"
+            "the other device ended the session; check what it shows if this repeats"
         }
         WouldBlock | TimedOut => "the other device stopped responding",
         _ => return e.into(),

@@ -1,7 +1,7 @@
 //! Finds the devices of a group through encrypted LAN broadcasts.
 use crate::{
     control::{Control, Event},
-    group::Group,
+    group::{Group, short_id},
     identity::key,
     profile::{Config, Invitation},
 };
@@ -103,6 +103,7 @@ pub struct Discovery {
     warned: bool,
     inviter: Option<(SocketAddr, Instant)>,
     members: BTreeMap<[u8; 32], Seen>,
+    reported: Vec<[u8; 32]>,
 }
 
 impl Discovery {
@@ -125,6 +126,7 @@ impl Discovery {
             warned: false,
             inviter: None,
             members: BTreeMap::new(),
+            reported: Vec::new(),
         })
     }
 
@@ -183,6 +185,11 @@ impl Discovery {
             } else if let Some([high, low]) = invitations.iter().find_map(|c| unseal(c, packet)) {
                 self.inviter = Some((address(high, low), now));
             }
+        }
+        if !self.members.keys().eq(&self.reported) {
+            self.reported = self.members.keys().copied().collect();
+            let ids = self.reported.iter().map(short_id).collect();
+            control.emit(Event::Reachable(ids));
         }
         Ok(())
     }

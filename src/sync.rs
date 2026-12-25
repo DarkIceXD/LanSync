@@ -7,9 +7,9 @@ mod plan;
 use crate::{
     control::{Control, Event},
     files::{Scan, Tree},
-    group::{Group, Introduction},
-    model::MAX_PATHS,
-    profile::Config,
+    group::{Group, Introduction, short_id},
+    model::{Clock, MAX_PATHS},
+    profile::{Config, Device},
     progress::Meter,
     store::Store,
     wire::{Channel, Peer, Side},
@@ -151,8 +151,7 @@ pub fn sync(
     control: &Control,
 ) -> Result<([u8; 32], usize)> {
     let mut config = store.config()?;
-    let (mut ch, peer) = Channel::open(socket, side, &config, control)
-        .context("authenticating the encrypted session")?;
+    let (mut ch, peer) = Channel::open(socket, side, &config, control).context("connecting")?;
     let device = match peer {
         Peer::Unverified(device) => device,
         Peer::Invited { slot, device } => {
@@ -162,7 +161,12 @@ pub fn sync(
     };
     greet(&mut ch, side, device, &mut config, store, control)?;
 
-    let id = HEXLOWER.encode(&config.identity());
+    control.emit(Event::RoundStarted(Device {
+        id: short_id(&device),
+        name: config.group()?.name(&device),
+    }));
+    let identity = config.identity();
+    let id = HEXLOWER.encode(&config.author.unwrap_or(identity));
     let recovering = config.generation != tree.generation;
     let started = Instant::now();
     let Scan {
@@ -171,10 +175,10 @@ pub fn sync(
         hashed_bytes: scanned_bytes,
     } = tree.scan()?;
     if let Some(path) = changing.first() {
-        control.emit(Event::Warning(format!(
-            "Skipped {} file(s) that are still being written, such as {path:?}. They sync once they stop changing.",
-            changing.len()
-        )));
+        control.emit(Event::Skipped {
+            path: path.clone(),
+            count: changing.len(),
+        });
     }
     let scanned = Instant::now();
     let previous = store.recover_and_checkpoint()?;
@@ -210,7 +214,18 @@ pub fn sync(
         }
     };
     let exchanged = Instant::now();
-    let copies = conflict::reserve(&index, &remote, |path| {
+    let group = config.group()?;
+    // A device that relays an edit is not the one that made it. Greeting left
+    // both devices with the same members, so they agree on this.
+    let origin = |clock: &Clock, other: &Clock, ours: bool| {
+        let mut authors = clock.ahead(other);
+        let author = authors.next().filter(|_| authors.next().is_none());
+        author.and_then(|id| group.author(id)).map_or_else(
+            || group.name(if ours { &identity } else { &device }),
+            str::to_owned,
+        )
+    };
+    let copies = conflict::reserve(&index, &remote, origin, |path| {
         let free = index.contains_key(path) || tree.vacant(path)?;
         ch.write_json(&free)?;
         let peer_free = ch.read_json::<bool>()?;

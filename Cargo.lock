@@ -1910,6 +1910,7 @@ dependencies = [
  "nsh-platform-android",
  "nsh-platform-linux",
  "nsh-testing",
+ "serde",
  "serde_json",
  "tempfile",
 ]

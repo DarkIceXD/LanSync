@@ -124,6 +124,12 @@ impl Group {
             .map_or_else(|| short_id(device), |member| member.name.clone())
     }
 
+    /// The name of the member that file versions call `author`.
+    pub fn author(&self, author: &str) -> Option<&str> {
+        let member = |member: &&Member| HEXLOWER.encode(&member.device) == author;
+        self.members.iter().find(member).map(|m| &*m.name)
+    }
+
     pub fn removed(&self, device: &[u8; 32]) -> bool {
         self.removed.contains(&HEXLOWER.encode(device))
     }

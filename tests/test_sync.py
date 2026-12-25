@@ -35,10 +35,11 @@ def digest(data):
 
 
 def kept_versions(name, *edits):
-    first, *others = sorted(edits, key=digest)
+    """Return the content of each file after a conflict between edits by (device, content)."""
+    first, *others = sorted(edits, key=lambda edit: digest(edit[1]))
     path = Path(name)
-    return {name: first, **{f"{path.stem} (conflict-{digest(edit)[:12]}){path.suffix}": edit
-                            for edit in others}}
+    return {name: first[1], **{f"{path.stem} (conflict from {device}, {digest(edit)[:4]}){path.suffix}": edit
+                               for device, edit in others}}
 
 
 class SyncTests(unittest.TestCase):
@@ -118,6 +119,68 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((self.host / "preserved").read_text(), "data")
         self.assertNotEqual(self.cli("host", "invite", self.host).stdout, code)
 
+    def test_changing_the_folder_keeps_the_pairing_and_every_version(self):
+        self.configure()
+        moved, state = self.base / "moved", self.base / "guest-state"
+        for name in ("same", "edited", "elsewhere"):
+            (self.guest / name).write_text("first")
+        with self.server() as port:
+            self.sync(port)
+            # The guest made the only and latest version of every file.
+            for name in ("same", "edited", "elsewhere"):
+                (self.guest / name).write_text("shared")
+            self.assertIn('Sent "edited".', self.sync(port).stderr)
+            ids = self.devices("guest")
+            for folder in (self.guest / "inside", self.base, state / "folder"):
+                self.cli("guest", "change-folder", folder, status=1)
+            self.cli("guest", "change-folder", self.guest)
+            self.assertIsNone(self.config("guest")["author"])
+            moved.mkdir()
+            (moved / "same").write_text("shared")
+            (moved / "edited").write_text("other")
+            (moved / "extra").write_text("extra")
+            before = {p.name: p.read_text() for p in self.guest.iterdir() if p.is_file()}
+            self.cli("guest", "change-folder", moved)
+            self.sync(port)
+            expected = {"same": "shared", "elsewhere": "shared", "extra": "extra",
+                        **kept_versions("edited", ("guest", "shared"), ("guest", "other"))}
+            for folder in (self.host, moved):
+                self.wait_for_files(folder, expected)
+            self.assertEqual({p.name: p.read_text() for p in self.guest.iterdir() if p.is_file()}, before)
+            self.assertEqual(self.devices("guest"), ids)
+            # From here on, changes and deletions spread as usual.
+            (moved / "same").write_text("again")
+            (moved / "extra").unlink()
+            (self.host / "elsewhere").unlink()
+            self.assertIn('Removed "extra" on the other device.', self.sync(port).stderr)
+            self.assertEqual((self.host / "same").read_text(), "again")
+            self.assertFalse((self.host / "extra").exists())
+            self.assertFalse((moved / "elsewhere").exists())
+
+    def test_an_interrupted_folder_change_loses_nothing(self):
+        for forgotten in (False, True):
+            with self.subTest(forgotten=forgotten):
+                self.setUp()
+                self.configure()
+                for name in ("notes", "kept"):
+                    (self.guest / name).write_text("first")
+                with self.server() as port:
+                    self.sync(port)
+                    (self.guest / "notes").write_text("second")
+                    self.sync(port)
+                    # The author changes first, then the history goes, then the folder changes.
+                    path = self.base / "guest-state/config.json"
+                    path.write_text(json.dumps({**self.config("guest"), "author": [7] * 32}))
+                    if forgotten:
+                        (self.base / "guest-state/group-index.json").write_text("{}")
+                    (self.guest / "notes").write_text("offline")
+                    self.sync(port)
+                    expected = {"notes": "offline"}
+                    if forgotten:
+                        expected = kept_versions("notes", ("guest", "second"), ("guest", "offline"))
+                    for folder in (self.host, self.guest):
+                        self.wait_for_files(folder, {"kept": "first", **expected})
+
     def test_messages_follow_durable_pairing_and_transfer(self):
         code = self.configure()
         (self.host / "notes").write_text("first")
@@ -134,8 +197,8 @@ class SyncTests(unittest.TestCase):
             self.assertEqual([received, completed], ['Received "notes".', "Sync complete."])
             (self.host / "notes").write_text("second")
             (self.guest / "notes").write_text("third")
-            _, copy = kept_versions("notes", "second", "third")
-            self.assertEqual(messages()[1:], [
+            _, copy = kept_versions("notes", ("host", "second"), ("guest", "third"))
+            self.assertEqual(messages(), [
                 f'Kept both versions of "notes". Saved the other edit as "{copy}".', "Sync complete."])
             (self.host / "notes").unlink()
             (self.guest / "notes").write_text("another edit")
@@ -272,11 +335,11 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(self.host.exists())
 
     def assert_versions(self, folders, name, *edits):
-        expected = kept_versions(name, *edits)
+        prefix = Path(name).stem + " (conflict from "
         for folder in folders:
-            actual = {file.name: file.read_text() for file in folder.iterdir()
-                      if file.name == name or file.name.startswith(Path(name).stem + " (conflict-")}
-            self.assertEqual(actual, expected)
+            copies = [file.read_text() for file in folder.iterdir() if file.name.startswith(prefix)]
+            self.assertEqual([(folder / name).read_text(), *sorted(copies, key=digest)],
+                             sorted(edits, key=digest))
 
     def test_separate_edits_keep_both_and_allow_normal_cleanup(self):
         self.configure()
@@ -293,14 +356,14 @@ class SyncTests(unittest.TestCase):
         with self.server() as port:
             self.sync(port)
             self.assert_versions([self.host, self.guest], "notes.txt", "phone", "laptop")
-            next(self.guest.glob("* (conflict-*.txt")).unlink()
+            next(self.guest.glob("* (conflict from *.txt")).unlink()
             (self.guest / "notes.txt").write_text("resolved")
             self.sync(port)
         self.assert_versions([self.host, self.guest], "notes.txt", "resolved")
 
     def test_pairing_conflict_skips_occupied_names_and_symlinks(self):
         self.configure()
-        versions = kept_versions("猫.txt", "one", "two")
+        versions = kept_versions("猫.txt", ("guest", "one"), ("host", "two"))
         original, copy = versions
         blocked = copy.replace(").txt", "-2).txt")
         link = copy.replace(").txt", "-3).txt")
@@ -366,7 +429,7 @@ class SyncTests(unittest.TestCase):
             (self.host / "entry").write_text("one")
             (self.guest / "entry").write_text("two")
             (self.guest / "other").write_text("still syncs")
-            _, copy = kept_versions("entry", "one", "two")
+            _, copy = kept_versions("entry", ("host", "one"), ("guest", "two"))
             for attempt in range(1, 101):
                 name = copy if attempt == 1 else copy.replace(")", f"-{attempt})")
                 (self.host / name).mkdir()
@@ -568,7 +631,10 @@ class SyncTests(unittest.TestCase):
             self.sync(port)
             self.assert_versions([self.host, self.guest], "notes", "phone edit", "tablet edit")
             self.sync(port, side="tablet")
-            self.assert_versions([tablet], "notes", "phone edit", "tablet edit")
+            # The host only relayed the edit of the tablet.
+            expected = kept_versions("notes", ("guest", "phone edit"), ("tablet", "tablet edit"))
+            for folder in (self.host, self.guest, tablet):
+                self.wait_for_files(folder, expected)
             self.assertEqual((self.guest / "other").read_text(), "relayed")
             self.assertFalse((self.guest / "old").exists())
             (self.guest / "notes").write_text("resolved")
@@ -621,7 +687,7 @@ class SyncTests(unittest.TestCase):
             self.wait_for_files(tablet, {"notes": "edited while offline"})
             self.wait_for_files(self.guest, {"new": "from tablet", "obsolete": None})
             for folder in (self.guest, tablet):
-                self.wait_for_files(folder, kept_versions("conflict", "phone", "tablet"))
+                self.wait_for_files(folder, kept_versions("conflict", ("guest", "phone"), ("tablet", "tablet")))
             self.assertEqual((self.guest / "upload").read_text(), "from phone")
             self.wait_for_files(tablet, {"upload": "from phone"})
 
@@ -842,7 +908,7 @@ class SyncTests(unittest.TestCase):
                 (self.guest / name).write_text(name)
             with self.writing(self.guest / "b"), self.writing(self.guest / "c"):
                 result = self.sync(port)
-            self.assertIn('Skipped 2 file(s) that are still being written, such as "b"', result.stderr)
+            self.assertIn('Skipped 2 files that are still changing, such as "b"', result.stderr)
             self.assertEqual({p.name: p.read_text() for p in self.host.iterdir() if p.is_file()},
                              {"a": "a", "b": "known version", "d": "d"})
             self.sync(port)

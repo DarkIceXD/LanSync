@@ -1,6 +1,7 @@
 //! All peer paths are resolved one component at a time below an open directory.
 //! A displaced file stays recoverable until its replacement is durable.
 use crate::{
+    choice::{Choice, Keep},
     control::{Control, Event},
     model::{MAX_PATHS, digest, valid_hash},
 };
@@ -178,9 +179,10 @@ fn restore(saved: &File, parent: &File, name: &str, control: &Control) -> Result
         Err(Errno::EXIST) => {
             let recovered = format!("lansync-recovered-{:032x}", random::<u128>());
             move_new(saved, name, parent, &recovered)?;
-            control.emit(Event::Warning(format!(
-                "Preserved a displaced copy of {name:?} as {recovered:?}."
-            )));
+            control.emit(Event::Recovered {
+                name: name.to_owned(),
+                copy: recovered,
+            });
         }
         Err(e) => return Err(e.into()),
     }
@@ -599,6 +601,58 @@ impl<'a> Tree<'a> {
         let saved = claim(&parent, &work, name, hash, self.control)?;
         remove(&saved, name)
     }
+
+    /// Carries out what the user chose. Deletes the version they dropped.
+    pub fn settle(&self, choice: &Choice, keep: Keep) -> Result<()> {
+        if self.vacant(&choice.copy)? {
+            return Ok(()); // Someone settled this already.
+        }
+        let digest = |path: &str| hash_file(&self.read(path)?, self.control);
+        // Both versions are in the same folder.
+        let (parent, copy) = self.parent(&choice.copy, false)?;
+        match keep {
+            Keep::Original => {
+                ensure!(
+                    !self.vacant(&choice.path)?,
+                    "{:?} was deleted; keep the other version instead",
+                    choice.path
+                );
+                self.discard(&choice.copy, &digest(&choice.copy)?)
+            }
+            Keep::Copy => {
+                let (_, name) = self.parent(&choice.path, false)?;
+                let saved = if self.vacant(&choice.path)? {
+                    None
+                } else {
+                    let hash = digest(&choice.path)?;
+                    let (work, _) = work_dir(&parent, Some(self.id), true)?
+                        .context("missing work directory")?;
+                    Some(claim(&parent, &work, name, &hash, self.control)?)
+                };
+                if let Err(e) = move_new(&parent, copy, &parent, name) {
+                    if let Some(saved) = saved {
+                        restore(&saved, &parent, name, self.control)?;
+                    }
+                    return Err(e).context("renaming the chosen version");
+                }
+                // Only drop the other version once the chosen one has its name for good.
+                parent.sync_all()?;
+                saved.map_or(Ok(()), |saved| remove(&saved, name))
+            }
+            Keep::Both => {
+                for attempt in 1.. {
+                    let path = choice.separate(attempt);
+                    let new = path.rsplit('/').next().unwrap();
+                    match move_new(&parent, copy, &parent, new) {
+                        Err(Errno::EXIST) => continue,
+                        result => result?,
+                    }
+                    break;
+                }
+                Ok(parent.sync_all()?)
+            }
+        }
+    }
 }
 
 // Capture by rename first, then check the bytes of the exact file being retired.
@@ -837,6 +891,72 @@ mod tests {
         assert!(tree.scan().is_err());
         assert!(tree.discard("item", &files["item"]).is_err());
         assert_eq!(fs::read(root.path().join("item"))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn a_choice_keeps_what_the_user_wants() -> Result<()> {
+        let copy = "docs/a (conflict from PC, ab12).txt";
+        let choice = Choice::parse(copy).unwrap();
+        for (keep, original, expected) in [
+            (Keep::Original, true, vec![("a.txt", "mine")]),
+            (Keep::Copy, true, vec![("a.txt", "theirs")]),
+            (Keep::Copy, false, vec![("a.txt", "theirs")]),
+            (
+                Keep::Both,
+                true,
+                vec![
+                    ("a (PC 2).txt", "theirs"),
+                    ("a (PC).txt", "taken"),
+                    ("a.txt", "mine"),
+                ],
+            ),
+        ] {
+            let root = tempfile::tempdir()?;
+            let id = Tree::register(root.path())?;
+            let control = Control::new(|event| panic!("{event}"));
+            let tree = Tree::open(root.path(), id, &control)?;
+            let docs = root.path().join("docs");
+            fs::create_dir(&docs)?;
+            fs::write(root.path().join(copy), "theirs")?;
+            if original {
+                fs::write(docs.join("a.txt"), "mine")?;
+            } else {
+                // The only version left must not go away.
+                assert!(tree.settle(&choice, Keep::Original).is_err());
+            }
+            if keep == Keep::Both {
+                fs::write(docs.join("a (PC).txt"), "taken")?;
+            }
+            tree.settle(&choice, keep)?;
+            tree.settle(&choice, keep)?;
+            // The scan would also bring back what is left in a work directory.
+            let files = tree.scan()?.files;
+            let names: Vec<_> = files.keys().map(|path| &path["docs/".len()..]).collect();
+            let expected_names: Vec<_> = expected.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, expected_names);
+            for (name, content) in expected {
+                assert_eq!(fs::read_to_string(docs.join(name))?, content);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_choice_that_fails_loses_neither_version() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Tree::register(root.path())?;
+        let control = Control::new(|_| ());
+        let tree = Tree::open(root.path(), id, &control)?;
+        let copy = "a (conflict from PC, ab12)";
+        fs::write(root.path().join("a"), "mine")?;
+        fs::write(root.path().join(copy), "theirs")?;
+        control.stop();
+        for keep in [Keep::Original, Keep::Copy] {
+            assert!(tree.settle(&Choice::parse(copy).unwrap(), keep).is_err());
+            assert_eq!(fs::read(root.path().join("a"))?, b"mine");
+            assert_eq!(fs::read(root.path().join(copy))?, b"theirs");
+        }
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 //! What a run shares with the program that started it.
-use crate::progress::Progress;
+use crate::{choice::Choice, profile::Device, progress::Progress};
 use anyhow::{Result, ensure};
 use std::{
     fmt,
@@ -27,6 +27,10 @@ pub enum Event {
     DeviceRemoved {
         name: String,
     },
+    /// The IDs of the other devices whose announcements arrive, whenever that changes.
+    Reachable(Vec<String>),
+    /// Until the round completes or fails, all events concern this device.
+    RoundStarted(Device),
     RoundCompleted {
         conflicts: usize,
     },
@@ -51,6 +55,28 @@ pub enum Event {
     Removed {
         path: String,
     },
+    /// The other device has this file now.
+    Sent {
+        path: String,
+    },
+    /// The other device deleted this file as well.
+    SentRemoval {
+        path: String,
+    },
+    /// Files that are still changing. Each round reports them again.
+    Skipped {
+        /// The first of them.
+        path: String,
+        count: usize,
+    },
+    /// Another program created the file while its former version was being put back.
+    Recovered {
+        name: String,
+        copy: String,
+    },
+    /// The files with two versions at the end of a round.
+    Choices(Vec<Choice>),
+    /// Other devices may not find this one by themselves.
     Warning(String),
     /// Repeats while a round transfers files.
     Progress(Progress),
@@ -65,6 +91,8 @@ impl fmt::Display for Event {
             Self::Paired { name } => write!(f, "Paired with {name}."),
             Self::DeviceAdded { name } => write!(f, "{name} joined through another device."),
             Self::DeviceRemoved { name } => write!(f, "{name} was removed on another device."),
+            Self::Reachable(ids) => write!(f, "Reachable devices: {}.", ids.join(", ")),
+            Self::RoundStarted(device) => write!(f, "Syncing with {}.", device.name),
             Self::RoundCompleted { conflicts: 0 } => write!(f, "Sync complete."),
             Self::RoundCompleted { conflicts } => {
                 write!(f, "Sync complete. {conflicts} unresolved conflict(s).")
@@ -85,6 +113,20 @@ impl fmt::Display for Event {
             ),
             Self::Received { path } => write!(f, "Received {path:?}."),
             Self::Removed { path } => write!(f, "Removed {path:?}."),
+            Self::Sent { path } => write!(f, "Sent {path:?}."),
+            Self::SentRemoval { path } => write!(f, "Removed {path:?} on the other device."),
+            Self::Skipped { path, count: 1 } => write!(
+                f,
+                "Skipped {path:?} because it is still changing. It syncs once it stops."
+            ),
+            Self::Skipped { path, count } => write!(
+                f,
+                "Skipped {count} files that are still changing, such as {path:?}. They sync once they stop."
+            ),
+            Self::Recovered { name, copy } => {
+                write!(f, "Preserved a displaced copy of {name:?} as {copy:?}.")
+            }
+            Self::Choices(open) => write!(f, "{} file(s) with two versions.", open.len()),
             Self::Warning(message) => f.write_str(message),
             Self::Progress(progress) => write!(f, "Syncing {progress}."),
             Self::Stats(stats) => write!(f, "stats {stats}"),

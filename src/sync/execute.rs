@@ -1,6 +1,7 @@
 use super::conflict::{Copies, CopyPlan};
 use super::plan::{Action, decide, pairs};
 use crate::{
+    choice,
     control::{Control, Event},
     files::{Changing, Incoming, Tree},
     model::{Entry, Manifest, digest},
@@ -118,15 +119,30 @@ impl Executor<'_> {
             }
             match decide(here, there) {
                 Action::Send => {
-                    self.send_as(path, path, here)
+                    let sent = self
+                        .send_as(path, path, here)
                         .with_context(|| format!("sending {path:?}"))?;
+                    if sent {
+                        let path = path.to_owned();
+                        self.control.emit(if here.hash.is_some() {
+                            Event::Sent { path }
+                        } else {
+                            Event::SentRemoval { path }
+                        });
+                    }
                 }
                 Action::Receive => {
                     let received = self
                         .receive(path, there, here.hash.as_deref(), None)
                         .with_context(|| format!("receiving {path:?}"))?;
                     if received {
-                        updates.insert(path.to_owned(), there.clone());
+                        let path = path.to_owned();
+                        updates.insert(path.clone(), there.clone());
+                        self.control.emit(if there.hash.is_some() {
+                            Event::Received { path }
+                        } else {
+                            Event::Removed { path }
+                        });
                     }
                 }
                 Action::Merge(clock) if here.clock != clock => {
@@ -158,6 +174,7 @@ impl Executor<'_> {
             index.extend(updates);
             self.store.checkpoint(&index)?;
         }
+        self.control.emit(Event::Choices(choice::open(&index)));
         Ok(conflicts)
     }
 
@@ -226,9 +243,10 @@ impl Executor<'_> {
     }
 
     fn skipped(&self, path: &str) {
-        self.control.emit(Event::Warning(format!(
-            "Skipped {path:?} because it changed during the transfer. It syncs once it stops changing."
-        )));
+        self.control.emit(Event::Skipped {
+            path: path.to_owned(),
+            count: 1,
+        });
     }
 
     // Returns whether the peer has the file now, or declined it.
@@ -270,16 +288,6 @@ impl Executor<'_> {
             path: path.to_owned(),
             entry: source.clone(),
         })?;
-
-        self.control.emit(if source.hash.is_some() {
-            Event::Received {
-                path: path.to_owned(),
-            }
-        } else {
-            Event::Removed {
-                path: path.to_owned(),
-            }
-        });
         Ok(true)
     }
 
@@ -342,7 +350,7 @@ mod tests {
         );
         let sent = |here: &Manifest, free| -> Result<[Vec<String>; 2]> {
             let plan = |local, remote| -> Result<Vec<String>> {
-                let copies = reserve(local, remote, |_| Ok(free))?;
+                let copies = reserve(local, remote, |_, _, _| "PC".into(), |_| Ok(free))?;
                 Ok(outgoing(local, remote, &copies)
                     .map(str::to_owned)
                     .collect())
@@ -359,7 +367,7 @@ mod tests {
             [vec!["deleted", "mine"], vec!["theirs"]]
         );
         // An interrupted round already delivered the copy.
-        let copy = reserve(&here, &there, |_| Ok(true))?
+        let copy = reserve(&here, &there, |_, _, _| "PC".into(), |_| Ok(true))?
             .by_original
             .remove("both")
             .unwrap();

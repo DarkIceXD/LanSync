@@ -58,6 +58,20 @@ fn listen(port: Option<u16>) -> io::Result<TcpListener> {
     Ok(listener)
 }
 
+// Raw socket errors do not say what to do about them.
+fn connect(address: &SocketAddr) -> Result<TcpStream> {
+    use io::ErrorKind::*;
+    TcpStream::connect_timeout(address, Duration::from_secs(3)).map_err(|e| match e.kind() {
+        ConnectionRefused => {
+            anyhow!("the other device does not accept connections; start sync there")
+        }
+        TimedOut | HostUnreachable | NetworkUnreachable => {
+            anyhow!("the other device cannot be reached; check the network and firewall on both")
+        }
+        _ => e.into(),
+    })
+}
+
 /// Syncs with the other devices until `control` stops it, or for one round
 /// with `once`. Returns the unresolved conflicts of that round.
 pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> {
@@ -74,10 +88,7 @@ pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> 
         control.emit(Event::RoundCompleted { conflicts });
         anyhow::Ok((device, conflicts))
     };
-    let call = |address: SocketAddr| {
-        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
-        round(socket, Side::Initiator)
-    };
+    let call = |address: SocketAddr| round(connect(&address)?, Side::Initiator);
     if let Some(address) = options.connect.filter(|_| options.once) {
         return Ok(call(address.into())?.1);
     }

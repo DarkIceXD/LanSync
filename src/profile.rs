@@ -1,5 +1,7 @@
 //! Device identity and the profile operations of the CLI and app.
 use crate::{
+    choice::{Choice, Keep},
+    control::Control,
     files::Tree,
     group::{Group, Introduction, clean_name, short_id},
     identity,
@@ -30,6 +32,9 @@ pub struct Config {
     pub root: PathBuf,
     pub folder_id: [u8; 16],
     pub private_key: [u8; 32],
+    /// Stands for this device in file versions once the folder changed. Until
+    /// then, its identity does.
+    pub author: Option<[u8; 32]>,
     pub name: String,
     /// Missing until this device reached the one that invited it.
     pub group: Option<Group>,
@@ -229,22 +234,63 @@ impl Store {
         self.save_config(&config)
     }
 
-    // Prepares everything but the config, which marks the device as configured.
-    fn configure(&self, root: &Path, name: &str, secret: [u8; 16]) -> Result<Config> {
+    /// Syncs another folder with the same devices. The files of the former one
+    /// stay there. Files that are already in the new one count as new, so they
+    /// neither replace nor give way to what the other devices have.
+    pub fn change_folder(&self, folder: &Path) -> Result<()> {
+        let mut config = self.config()?;
+        config.ensure_member()?;
+        let root = self.create_root(folder)?;
+        if root == config.root {
+            return Ok(());
+        }
         ensure!(
-            !self.dir.join("config.json").try_exists()?,
-            "this state directory is already configured"
+            !root.starts_with(&config.root) && !config.root.starts_with(&root),
+            "the new folder and the current one must not contain each other"
         );
+        let folder_id = Tree::register(&root)?;
+        // The other devices know versions that this one made of files the new
+        // folder lacks or has with other content. A new author makes them
+        // unrelated. An interruption leaves the former folder without a part of
+        // its history, but never the new one with a history that is not its own.
+        config.author = Some(rand::random());
+        self.save_config(&config)?;
+        self.checkpoint(&Manifest::new())?;
+        config.root = root;
+        config.folder_id = folder_id;
+        config.generation = None;
+        self.save_config(&config)
+    }
+
+    /// Settles which version of a file to keep, on all devices.
+    pub fn settle(&self, choice: &Choice, keep: Keep) -> Result<()> {
+        let config = self.config()?;
+        let control = Control::new(|_| ());
+        Tree::open(&config.root, config.folder_id, &control)?.settle(choice, keep)
+    }
+
+    fn create_root(&self, root: &Path) -> Result<PathBuf> {
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
         ensure!(
             !self.dir.starts_with(&root) && !root.starts_with(&self.dir),
             "choose separate, non-overlapping state and sync directories"
         );
+        Ok(root)
+    }
+
+    // Prepares everything but the config, which marks the device as configured.
+    fn configure(&self, root: &Path, name: &str, secret: [u8; 16]) -> Result<Config> {
+        ensure!(
+            !self.dir.join("config.json").try_exists()?,
+            "this state directory is already configured"
+        );
+        let root = self.create_root(root)?;
         let folder_id = Tree::register(&root)?;
         self.checkpoint(&Manifest::new())?;
         Ok(Config {
             private_key: identity::generate_private_key()?,
+            author: None,
             folder_id,
             root,
             name: clean_name(name),

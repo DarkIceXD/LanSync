@@ -1,5 +1,6 @@
 package net.lansync.app;
 
+import android.content.Context;
 import android.database.*;
 import android.os.*;
 import android.provider.DocumentsContract.Document;
@@ -14,6 +15,8 @@ public final class SyncDocuments extends DocumentsProvider {
   static final String AUTHORITY = "net.lansync.app.documents";
   static final String ROOT = "files";
   static final String HOME = "home";
+  // Files in a shared sync folder are not listed, only opened on behalf of the app.
+  private static final String SHARED = "shared";
   private static final String[] DOCS = {
     Document.COLUMN_DOCUMENT_ID,
     Document.COLUMN_DISPLAY_NAME,
@@ -50,12 +53,26 @@ public final class SyncDocuments extends DocumentsProvider {
         && name.indexOf(0) < 0;
   }
 
+  private static File shared() throws IOException {
+    return Environment.getExternalStorageDirectory().getCanonicalFile();
+  }
+
+  static String documentId(Context context, File file) throws IOException {
+    String path = file.getCanonicalPath();
+    String home = Platform.folderPath(context) + "/";
+    if (path.startsWith(home)) return HOME + "/" + path.substring(home.length());
+    String shared = shared() + "/";
+    if (path.startsWith(shared)) return SHARED + "/" + path.substring(shared.length());
+    throw new IOException("This file is not on shared storage.");
+  }
+
   private File resolve(String id) throws FileNotFoundException {
     try {
-      File file = root();
-      if (id.equals(HOME)) return file;
-      if (!id.startsWith(HOME + "/")) throw new IOException();
-      for (String part : id.substring(HOME.length() + 1).split("/", -1)) {
+      if (id.equals(HOME)) return root();
+      boolean home = id.startsWith(HOME + "/");
+      if (!home && !id.startsWith(SHARED + "/")) throw new IOException();
+      File file = home ? root() : shared();
+      for (String part : id.substring(id.indexOf('/') + 1).split("/", -1)) {
         if (!safe(part)) throw new IOException();
         file = new File(file, part);
         if (!file.equals(file.getCanonicalFile())) throw new IOException();
@@ -83,21 +100,23 @@ public final class SyncDocuments extends DocumentsProvider {
     return c;
   }
 
+  static String mime(File file) {
+    if (file.isDirectory()) return Document.MIME_TYPE_DIR;
+    String name = file.getName();
+    String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+        name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+    return mime == null ? "application/octet-stream" : mime;
+  }
+
   private static void addFile(MatrixCursor c, String id, File file) {
     String name = file.getName();
-    String mime =
-        file.isDirectory()
-            ? Document.MIME_TYPE_DIR
-            : MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(
-                    name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
     int flags =
         file.isDirectory() ? Document.FLAG_DIR_SUPPORTS_CREATE : Document.FLAG_SUPPORTS_WRITE;
     if (!id.equals(HOME)) flags |= Document.FLAG_SUPPORTS_RENAME | Document.FLAG_SUPPORTS_DELETE;
     c.newRow()
         .add(Document.COLUMN_DOCUMENT_ID, id)
         .add(Document.COLUMN_DISPLAY_NAME, id.equals(HOME) ? "LANSync files" : name)
-        .add(Document.COLUMN_MIME_TYPE, mime == null ? "application/octet-stream" : mime)
+        .add(Document.COLUMN_MIME_TYPE, mime(file))
         .add(Document.COLUMN_SIZE, file.length())
         .add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
         .add(Document.COLUMN_FLAGS, flags);

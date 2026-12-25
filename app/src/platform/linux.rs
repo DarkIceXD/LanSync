@@ -38,6 +38,10 @@ pub async fn browse(folder: PathBuf) -> Result<()> {
     open_path(folder).await.map_err(Error::msg)
 }
 
+pub async fn open_file(file: PathBuf) -> Result<()> {
+    open_path(file).await.map_err(Error::msg)
+}
+
 pub async fn copy_code(code: String) -> Result<()> {
     ensure!(
         set_clipboard_text(code).await != ClipboardWrite::Failed,

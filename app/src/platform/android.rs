@@ -180,6 +180,12 @@ pub async fn browse(folder: PathBuf) -> Result<()> {
     open(intent).await.map(drop)
 }
 
+pub async fn open_file(file: PathBuf) -> Result<()> {
+    let file = file.to_string_lossy();
+    let intent = call("openFile", Argument::Text(&file), INTENT)?.context("missing viewer")?;
+    open(intent).await.map(drop)
+}
+
 pub async fn copy_code(code: String) -> Result<()> {
     call("copyCode", Argument::Text(&code), "V").map(drop)
 }
@@ -221,6 +227,15 @@ extern "system" fn Java_net_lansync_app_SyncService_sync(env: JNIEnv, service: J
             Ok(())
         });
     });
+}
+
+/// The user paused sync in the notification.
+#[unsafe(no_mangle)]
+extern "system" fn Java_net_lansync_app_SyncService_pause(_: JNIEnv, _: JClass) {
+    if let Some(session) = SESSION.get() {
+        // Sync stops even if the next start of the app will not know of the pause.
+        let _ = session.pause();
+    }
 }
 
 #[unsafe(no_mangle)]

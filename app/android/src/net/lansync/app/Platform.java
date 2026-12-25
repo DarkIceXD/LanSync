@@ -79,6 +79,18 @@ final class Platform {
         DocumentsContract.Document.MIME_TYPE_DIR);
   }
 
+  /** An app that shows one file, which gets access to nothing else. */
+  static Intent openFile(Context context, String path) throws IOException {
+    File file = new File(path);
+    if (!file.isFile()) throw new IOException("This file no longer exists.");
+    Uri uri = DocumentsContract.buildDocumentUri(
+        SyncDocuments.AUTHORITY, SyncDocuments.documentId(context, file));
+    Intent view = new Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, SyncDocuments.mime(file))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    return Intent.createChooser(view, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+  }
+
   /** Copies the pairing code without showing it in Android's clipboard preview. */
   static void copyCode(Context context, String code) {
     ClipData clip = ClipData.newPlainText("LANSync invitation", code);

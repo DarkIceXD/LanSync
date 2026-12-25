@@ -29,6 +29,13 @@ impl Clock {
         joined
     }
 
+    /// The devices with changes that the other clock lacks.
+    pub fn ahead(&self, other: &Self) -> impl Iterator<Item = &str> {
+        let ahead = |(id, count): &(&String, &u64)| other.0.get(*id) < Some(*count);
+        let ids: Vec<_> = self.0.iter().filter(ahead).map(|(id, _)| &**id).collect();
+        ids.into_iter()
+    }
+
     pub fn valid(&self) -> bool {
         !self.0.is_empty()
             && self

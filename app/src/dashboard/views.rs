@@ -50,7 +50,7 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
         .gap_5()
         .child(header)
         .child(when(
-            move || s.editor.get().is_none() && !s.error.get().is_empty(),
+            move || s.sheet.with(Option::is_none) && !s.error.get().is_empty(),
             move || {
                 // Only a failed launch leaves nothing else to act on.
                 let resolve = ui::button(
@@ -67,7 +67,7 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                         if s.loaded.get_untracked() {
                             s.error.set(String::new());
                         } else {
-                            s.run(s.reload());
+                            s.run(s.open());
                         }
                     },
                 );
@@ -102,6 +102,10 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
                         .gap_4()
                         .child(overview)
                         .child(when(
+                            move || s.live.with(|l| !l.choices.is_empty()),
+                            move || choices(s),
+                        ))
+                        .child(when(
                             move || !s.invitation().is_empty(),
                             move || invitation(s),
                         ))
@@ -123,8 +127,8 @@ pub(super) fn page(s: Dashboard) -> impl IntoElement {
         .bg(move || theme().background)
         .child(scroll().flex_1().child(page))
         .child(when(
-            move || s.editor.get().is_some(),
-            move || editor(s, s.editor.get_untracked().unwrap()),
+            move || s.sheet.with(Option::is_some),
+            move || sheet(s, s.sheet.get_untracked().unwrap()),
         ))
 }
 
@@ -158,7 +162,7 @@ fn invitation(s: Dashboard) -> impl IntoElement {
     );
     ui::card(Icon::Code, "Pairing code")
         .child(ui::note(
-            "Enter this code on the new device, then start sync on both devices.",
+            "Enter this code in LANSync on the new device, with both on the same network.",
         ))
         .child(ui::actions().items_center().child(code).child(copy))
 }
@@ -174,18 +178,33 @@ fn detail_card(icon: Icon, title: &'static str) -> View {
 fn folder_card(s: Dashboard) -> impl IntoElement {
     detail_card(Icon::Folder, "Sync folder")
         .child(ui::note(move || platform::describe(&s.folder_path())).select_text())
-        .child(ui::actions().mt(Length::Auto).child(ui::button(
-            move || {
-                if s.profile.with(Option::is_some) {
-                    "Browse files"
-                } else {
-                    "Choose folder"
-                }
-            },
-            Secondary,
-            move || s.busy.get(),
-            move || s.folder_action(),
-        )))
+        .child(
+            ui::actions()
+                .mt(Length::Auto)
+                .child(when(
+                    move || s.profile.with(Option::is_some),
+                    move || {
+                        ui::button(
+                            "Browse files",
+                            Secondary,
+                            move || s.busy.get(),
+                            move || s.browse(),
+                        )
+                    },
+                ))
+                .child(ui::button(
+                    move || {
+                        if s.profile.with(Option::is_some) {
+                            "Change folder"
+                        } else {
+                            "Choose folder"
+                        }
+                    },
+                    Secondary,
+                    move || s.busy.get(),
+                    move || s.choose_folder(),
+                )),
+        )
 }
 
 fn pairing(s: Dashboard) -> impl IntoElement {
@@ -206,7 +225,7 @@ fn pairing(s: Dashboard) -> impl IntoElement {
                     "Enter pairing code",
                     Secondary,
                     move || s.busy.get(),
-                    move || s.edit(Some(Editor::Join)),
+                    move || s.show(Some(Sheet::Join)),
                 )),
         )
 }
@@ -214,37 +233,15 @@ fn pairing(s: Dashboard) -> impl IntoElement {
 fn status(s: Dashboard) -> impl IntoElement {
     ui::hero(
         Some("Folder sync"),
-        move || s.live.with(|live| live.status.label().to_owned()),
         move || {
-            let Some(p) = s.profile.get() else {
-                return String::new();
-            };
-            match s.live.with(|l| (l.status, l.failure.clone())) {
-                (Status::Failed, failure) if !failure.is_empty() => return failure,
-                (Status::Syncing(progress), _) => return progress.to_string(),
-                (Status::Synced { conflicts }, _) if conflicts > 0 => {
-                    return format!(
-                        "{conflicts} {} not synced. See Recent activity, rename one version, and it will sync again.",
-                        if conflicts == 1 {
-                            "file was"
-                        } else {
-                            "files were"
-                        }
-                    );
-                }
-                _ => (),
-            }
-            let mut label = match p.others.len() {
-                0 => "Awaiting first connection".into(),
-                1 => "1 paired device".into(),
-                count => format!("{count} paired devices"),
-            };
-            s.live.with(|l| {
-                if !l.last_sync.is_empty() {
-                    label.push_str(&format!(" · Last sync {}", l.last_sync));
-                }
-            });
-            label
+            let others = s.devices().1;
+            s.live.with(|live| live.headline(&others))
+        },
+        move || {
+            s.profile.with(|profile| match profile {
+                Some(profile) => s.live.with(|live| live.explanation(profile)),
+                None => String::new(),
+            })
         },
         Some(
             when(
@@ -279,7 +276,7 @@ fn status(s: Dashboard) -> impl IntoElement {
 }
 
 fn device_settings(s: Dashboard) -> impl IntoElement {
-    let locked = move || s.locked();
+    let busy = move || s.busy.get();
     detail_card(Icon::Settings, "Device settings")
         .child(ui::note(move || {
             if s.invitation().is_empty() {
@@ -289,34 +286,42 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
             }
         }))
         .child(when(
-            move || s.live.with(|l| l.status.running()),
-            || ui::note("Pause sync to change settings."),
+            // Whoever connects by address has to enter any other port.
+            move || {
+                s.live
+                    .with(|l| l.status.running() && ![0, DEFAULT_PORT].contains(&l.port))
+            },
+            move || {
+                ui::note(move || {
+                    let port = s.live.with(|l| l.port);
+                    format!("To connect by address, others need port {port}.")
+                })
+            },
         ))
         .child(
             ui::actions()
                 .mt(Length::Auto)
                 .child(when(
                     move || s.connected() && s.invitation().is_empty(),
-                    move || ui::button("Add device", Secondary, locked, move || s.add_device()),
+                    move || ui::button("Add device", Secondary, busy, move || s.add_device()),
                 ))
-                .child(ui::button("Connection", Secondary, locked, move || {
-                    s.edit(Some(Editor::Address))
+                .child(ui::button("Connection", Secondary, busy, move || {
+                    s.show(Some(Sheet::Address))
                 })),
         )
 }
 
-// The IDs tell devices with the same name apart.
-fn device_row(name: impl IntoReactive<SharedString>, id: impl IntoReactive<SharedString>) -> View {
+fn row(title: impl IntoReactive<SharedString>, detail: impl IntoReactive<SharedString>) -> View {
     let label = view()
         .flex_1()
         .min_w(px(0.0))
         .child(
-            text(name)
+            text(title)
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         )
-        .child(ui::note(id));
+        .child(ui::note(detail));
     view()
         .flex_row()
         .items_center()
@@ -327,6 +332,18 @@ fn device_row(name: impl IntoReactive<SharedString>, id: impl IntoReactive<Share
 
 fn devices(s: Dashboard) -> impl IntoElement {
     let this = move || s.devices().0;
+    // Only the IDs tell devices with the same name apart.
+    let detail = move |state: String, device: &Device| {
+        let (this, others) = s.devices();
+        let same = |other: &Device| other.name == device.name;
+        if this.iter().chain(&others).filter(|d| same(d)).count() < 2 {
+            state
+        } else if state.is_empty() {
+            device.id.clone()
+        } else {
+            format!("{state} · {}", device.id)
+        }
+    };
     let others = each(
         move || s.devices().1,
         |device| device.id.clone(),
@@ -334,92 +351,106 @@ fn devices(s: Dashboard) -> impl IntoElement {
             let remove = ui::button(
                 "Remove",
                 Secondary,
-                move || s.locked(),
+                move || s.busy.get(),
                 move || s.remove_device(device.get_untracked()),
             )
             .accessibility_label(move || format!("Remove {}", device.get().name));
-            device_row(move || device.get().name, move || device.get().id).child(remove)
+            let state = move || {
+                let device = device.get();
+                detail(s.live.with(|l| l.device_state(&device.id)), &device)
+            };
+            row(move || device.get().name, state).child(remove)
         },
     );
     ui::card(Icon::Pair, "Devices")
-        .child(device_row(
+        .child(row(
             move || this().map(|d| d.name).unwrap_or_default(),
-            move || this().map_or_else(String::new, |d| format!("{} · This device", d.id)),
+            move || this().map_or_else(String::new, |d| detail("This device".into(), &d)),
         ))
         .child(others)
 }
 
 fn activity(s: Dashboard) -> impl IntoElement {
+    let entries = each(
+        move || -> Vec<Entry> {
+            s.live
+                .with(|l| l.activity.entries.iter().cloned().collect())
+        },
+        |entry| entry.id,
+        |entry, _| row(move || entry.get().title(), move || entry.get().detail()),
+    );
+    let empty = when(
+        move || s.live.with(|l| l.activity.entries.is_empty()),
+        || ui::note("Nothing yet. Files that sync show up here."),
+    );
     view()
         .gap_4()
         .child(
-            ui::card(Icon::Activity, "Recent activity").child(
-                ui::note(move || {
-                    s.live.with(|l| {
-                        if l.activity.is_empty() {
-                            return "No transfers yet.".into();
-                        }
-                        let lines: Vec<_> = l.activity.iter().map(String::as_str).collect();
-                        lines.join("\n")
-                    })
-                })
-                .select_text(),
-            ),
+            ui::card(Icon::Activity, "Recent activity")
+                .child(empty)
+                .child(entries),
         )
         .child(ui::actions().child(ui::button(
-            "Change folder or pairing",
+            "Unpair this device",
             Secondary,
-            move || s.locked(),
+            move || s.busy.get(),
             move || s.unpair(),
         )))
 }
 
-fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
-    let (label, hint, submit) = match mode {
-        Editor::Join => ("Pairing code", "Pairing code", "Join"),
-        Editor::Address => ("Preferred device address", "192.168.1.20", "Save"),
-    };
-    let icon = match mode {
-        Editor::Join => Icon::Code,
-        Editor::Address => Icon::Pair,
-    };
-    let mut body = view().gap_4().p_5().child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(ui::icon_tile(icon))
-            .child(ui::heading(mode.title()).min_w(px(0.0)).flex_shrink(1.0)),
+fn choices(s: Dashboard) -> impl IntoElement {
+    let open = each(
+        move || s.live.with(|l| l.choices.clone()),
+        |choice| choice.copy.clone(),
+        move |choice, _| {
+            let choose = ui::button(
+                "Choose",
+                Primary,
+                move || s.busy.get(),
+                move || s.show(Some(Sheet::Choose(choice.get_untracked()))),
+            )
+            .accessibility_label(move || {
+                format!(
+                    "Choose a version of {}",
+                    activity::file_name(&choice.get().path)
+                )
+            });
+            row(
+                move || activity::file_name(&choice.get().path),
+                move || {
+                    let place = activity::location(&choice.get().path);
+                    activity::details([&place, "Edited on two devices"])
+                },
+            )
+            .child(choose)
+        },
     );
-    if mode == Editor::Address {
-        body = body.child(ui::note(
-            "Leave blank to find devices automatically. To prefer one, enter its IPv4 address, adding a port only if it doesn’t use 43174. For the first sync, use the device that shows the pairing code.",
-        ));
-    }
-    let content = body
-        .child(ui::field(label, hint, s.draft, move || s.submit(mode)))
+    ui::card(Icon::Versions, "Choose a version").child(open)
+}
+
+fn sheet(s: Dashboard, sheet: Sheet) -> impl IntoElement {
+    let title = sheet.title();
+    let (icon, content) = match sheet {
+        Sheet::Join => (Icon::Code, editor(s, true).into_element()),
+        Sheet::Address => (Icon::Pair, editor(s, false).into_element()),
+        Sheet::Choose(choice) => (Icon::Versions, chooser(s, choice).into_element()),
+    };
+    let content = view()
+        .gap_4()
+        .p_5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(ui::icon_tile(icon))
+                .child(ui::heading(title).min_w(px(0.0)).flex_shrink(1.0)),
+        )
         .child(when(
             move || !s.error.get().is_empty(),
             move || ui::error(s.error),
         ))
-        .child(
-            ui::actions()
-                .child(ui::button(
-                    submit,
-                    Primary,
-                    move || {
-                        s.locked()
-                            || (mode != Editor::Address && s.draft.with(|v| v.trim().is_empty()))
-                    },
-                    move || s.submit(mode),
-                ))
-                .child(ui::button(
-                    "Cancel",
-                    Secondary,
-                    move || s.busy.get(),
-                    move || s.edit(None),
-                )),
-        );
+        .child(content);
     let panel = view()
         .w_full()
         .max_w(px(480.0))
@@ -436,7 +467,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
             .child(content),
     );
     dialog()
-        .label(mode.title())
+        .label(title)
         .animation(if nsh_core::element::reduce_motion() {
             ModalAnimation::None
         } else {
@@ -444,7 +475,7 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
         })
         .on_cancel(move |_: &()| {
             if !s.busy.get_untracked() {
-                s.edit(None);
+                s.show(None);
             }
         })
         .child(
@@ -462,5 +493,102 @@ fn editor(s: Dashboard, mode: Editor) -> impl IntoElement {
                         .items_center()
                         .child(panel),
                 ),
+        )
+}
+
+fn close(s: Dashboard, label: &'static str) -> impl IntoElement {
+    ui::button(label, Secondary, move || s.busy.get(), move || s.show(None))
+}
+
+// Edits the pairing code to join with, or else the address to connect to.
+fn editor(s: Dashboard, join: bool) -> impl IntoElement {
+    let (label, hint, submit) = if join {
+        ("Pairing code", "Pairing code", "Join")
+    } else {
+        ("Preferred device address", "192.168.1.20", "Save")
+    };
+    let mut body = view().gap_4();
+    if !join {
+        body = body.child(ui::note(
+            "Leave blank to find devices automatically. To prefer one, enter its IPv4 address, adding a port only if it doesn’t use 43174. For the first sync, use the device that shows the pairing code.",
+        ));
+    }
+    body.child(ui::field(label, hint, s.draft, move || s.submit(join)))
+        .child(
+            ui::actions()
+                .child(ui::button(
+                    submit,
+                    Primary,
+                    move || s.busy.get() || (join && s.draft.with(|v| v.trim().is_empty())),
+                    move || s.submit(join),
+                ))
+                .child(close(s, "Cancel")),
+        )
+}
+
+fn chooser(s: Dashboard, choice: Choice) -> impl IntoElement {
+    let (this, others) = s.devices();
+    let from = |device: &str| match &this {
+        Some(this) if this.name == device => "From this device".to_owned(),
+        _ => format!("From {device}"),
+    };
+    // With two devices, the version that kept the name comes from the other one.
+    let mut rest = this
+        .iter()
+        .chain(&others)
+        .filter(|d| d.name != choice.device);
+    let other = match (rest.next(), rest.next(), others.len()) {
+        (Some(device), None, 1) => from(&device.name),
+        _ => "The other version".to_owned(),
+    };
+    let version = |label: String, path: &str, keep: Keep| {
+        let (path, choice) = (path.to_owned(), choice.clone());
+        let open = ui::button(
+            "Open",
+            Secondary,
+            move || s.busy.get(),
+            move || s.open_file(&path),
+        )
+        .accessibility_label(format!("Open: {label}"));
+        let keep = ui::button(
+            "Keep",
+            Primary,
+            move || s.busy.get(),
+            move || s.settle(choice.clone(), keep),
+        )
+        .accessibility_label(format!("Keep: {label}"));
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                text(label)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
+            )
+            .child(open)
+            .child(keep)
+    };
+    let both = choice.clone();
+    view()
+        .gap_4()
+        .child(ui::note(format!(
+            "{} was edited on two devices before they could sync. The version you don’t keep is deleted on all your devices.",
+            activity::file_name(&choice.path),
+        )))
+        .child(version(from(&choice.device), &choice.copy, Keep::Copy))
+        .child(version(other, &choice.path, Keep::Original))
+        .child(
+            ui::actions()
+                .child(ui::button(
+                    "Keep both",
+                    Secondary,
+                    move || s.busy.get(),
+                    move || s.settle(both.clone(), Keep::Both),
+                ))
+                .child(close(s, "Cancel")),
         )
 }

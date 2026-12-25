@@ -98,6 +98,7 @@ pub(crate) enum Icon {
     Settings,
     Activity,
     Code,
+    Versions,
 }
 
 pub(crate) fn icon_tile(icon: Icon) -> View {
@@ -112,6 +113,9 @@ pub(crate) fn icon_tile(icon: Icon) -> View {
             "M3 7 H6 M12 7 H21 M3 17 H13 M19 17 H21 M12 7 A3 3 0 1 1 6 7 A3 3 0 1 1 12 7 M19 17 A3 3 0 1 1 13 17 A3 3 0 1 1 19 17"
         }
         Icon::Activity => "M2 13 H7 L10 5 L14 19 L17 11 H22",
+        Icon::Versions => {
+            "M8 3 H18 Q21 3 21 6 V16 M5 7 H14 Q17 7 17 10 V18 Q17 21 14 21 H5 Q2 21 2 18 V10 Q2 7 5 7 Z"
+        }
         Icon::Code => "M9 5 L3 12 L9 19 M15 5 L21 12 L15 19",
     };
     view()

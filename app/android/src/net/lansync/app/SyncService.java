@@ -11,6 +11,7 @@ import android.os.IBinder;
 import android.os.PowerManager;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Keeps the process, CPU and LAN broadcasts available while the app syncs. */
 public final class SyncService extends Service {
@@ -22,8 +23,14 @@ public final class SyncService extends Service {
   // Starts and stops take turns, and only the last one ends the service.
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
+  // The app can stop a sync and start the next one before Android destroys this
+  // service, which must then leave the new sync alone.
+  private final AtomicInteger unfinished = new AtomicInteger();
+
   /** Runs the sync that the app announced until it ends. Returns at once without one. */
   private native void sync();
+
+  private static native void pause();
 
   private static native void stop();
 
@@ -35,7 +42,8 @@ public final class SyncService extends Service {
   @Override public int onStartCommand(Intent intent, int flags, int startId) {
     boolean stopping = intent != null && STOP.equals(intent.getAction());
     startForeground(NOTICE, notification(stopping ? "Stopping sync" : "Starting sync", -1));
-    if (stopping) stop();
+    if (stopping) pause();
+    unfinished.incrementAndGet();
     worker.execute(() -> {
       PowerManager.WakeLock wake = getSystemService(PowerManager.class)
           .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LANSync:transfer");
@@ -50,6 +58,7 @@ public final class SyncService extends Service {
       } finally {
         if (multicast != null) multicast.release();
         wake.release();
+        unfinished.decrementAndGet();
         stopSelf(startId);
       }
     });
@@ -79,7 +88,7 @@ public final class SyncService extends Service {
   }
 
   @Override public void onDestroy() {
-    stop();
+    if (unfinished.get() > 0) stop();
     worker.shutdown();
   }
 
