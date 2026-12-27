@@ -1,5 +1,5 @@
 //! Files with two versions: how the second one is named, and what became of the choice.
-use crate::model::Manifest;
+use crate::model::{Digest, Manifest};
 use serde::{Deserialize, Serialize};
 
 const MARK: &str = " (conflict from ";
@@ -40,11 +40,11 @@ fn cut(text: &str, max: usize) -> &str {
 
 /// The name for the second version of a file. Keeps the extension when
 /// possible. Limits are in bytes, even for UTF-8.
-pub fn sibling(path: &str, device: &str, hash: &str, attempt: usize) -> Option<String> {
+pub fn sibling(path: &str, device: &str, hash: Digest, attempt: usize) -> Option<String> {
     let (folder, stem, ext) = parts(path);
     // Android's shared storage refuses more characters than Linux.
     let device = device.replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "-");
-    let (device, hash) = (cut(&device, MAX_DEVICE), &hash[..4]);
+    let (device, hash) = (cut(&device, MAX_DEVICE), &hash.to_string()[..4]);
     let suffix = match attempt {
         1 => format!("{MARK}{device}, {hash})"),
         _ => format!("{MARK}{device}, {hash}-{attempt})"),
@@ -91,7 +91,7 @@ impl Choice {
 
 /// The choices that are still open.
 pub fn open(index: &Manifest) -> Vec<Choice> {
-    let exists = |path: &str| index.get(path).is_some_and(|entry| entry.hash.is_some());
+    let exists = |path: &str| index.get(path).is_some_and(|entry| entry.file.is_some());
     let copies = index.keys().filter_map(|path| Choice::parse(path));
     copies
         .filter(|choice| exists(&choice.copy) && exists(&choice.path))
@@ -101,11 +101,15 @@ pub fn open(index: &Manifest) -> Vec<Choice> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{files::check_path, model::entry};
+    use crate::{
+        files::check_path,
+        model::{entry, hash},
+    };
 
     #[test]
     fn second_versions_are_named_after_their_device_and_lead_back() {
-        let hash = "ab12".repeat(8);
+        let digits = format!("\"{}\"", "ab12".repeat(8));
+        let hash = serde_json::from_str(&digits).unwrap();
         for (path, device, attempt, expected) in [
             (
                 "docs/.env",
@@ -122,7 +126,7 @@ mod tests {
             ("notes", "a/b:c", 3, "notes (conflict from a-b-c, ab12-3)"),
             ("a.b)c", "PC", 1, "a (conflict from PC, ab12).b)c"),
         ] {
-            let copy = sibling(path, device, &hash, attempt).unwrap();
+            let copy = sibling(path, device, hash, attempt).unwrap();
             assert_eq!(copy, expected);
             let choice = Choice::parse(&copy).unwrap();
             assert_eq!((&*choice.path, &choice.copy), (path, &copy));
@@ -142,21 +146,20 @@ mod tests {
 
     #[test]
     fn long_names_fit() {
-        let hash = "a".repeat(32);
+        let hash = hash('a');
         let long = format!("{}.txt", "猫".repeat(83));
-        let copy = sibling(&long, &"é".repeat(64), &hash, 2).unwrap();
+        let copy = sibling(&long, &"é".repeat(64), hash, 2).unwrap();
         check_path(&copy).unwrap();
         assert!(copy.starts_with('猫') && copy.ends_with(", aaaa-2).txt"));
         let deep = format!("{}x", format!("{}/", "a".repeat(254)).repeat(16));
         check_path(&deep).unwrap();
-        assert!(sibling(&deep, "PC", &hash, 1).is_none());
+        assert!(sibling(&deep, "PC", hash, 1).is_none());
     }
 
     #[test]
     fn a_choice_is_open_while_both_versions_exist() {
         let copy = "a (conflict from PC, ab12)".to_owned();
-        let hash = "0".repeat(32);
-        let file = |exists: bool| entry(&[("x", 1)], exists.then_some(&hash));
+        let file = |exists: bool| entry(&[("x", 1)], exists.then_some(hash('0')));
         let mut index = Manifest::from([("a".to_owned(), file(true)), (copy.clone(), file(true))]);
         assert_eq!(open(&index), [Choice::parse(&copy).unwrap()]);
         for path in ["a", &copy] {

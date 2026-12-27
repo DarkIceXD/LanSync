@@ -21,7 +21,8 @@ pub enum Status {
     Reconnecting,
     Syncing(Progress),
     Synced {
-        conflicts: usize,
+        /// The files that need the user.
+        unresolved: usize,
     },
     Stopping,
     Failed,
@@ -39,7 +40,7 @@ impl Status {
             Self::Waiting => "Looking for devices",
             Self::Reconnecting => "Waiting to reconnect",
             Self::Syncing(_) => "Syncing",
-            Self::Synced { conflicts: 0 } => "Synced",
+            Self::Synced { unresolved: 0 } => "Synced",
             Self::Synced { .. } => "Some files need attention",
             Self::Stopping => "Stopping sync",
             Self::Failed => "Sync stopped",
@@ -65,6 +66,9 @@ pub struct Live {
     /// Why the last connection failed. Only current while the status is `Reconnecting`.
     #[serde(skip)]
     pub problem: String,
+    /// Why other devices may not find this one, if so.
+    #[serde(skip)]
+    warning: String,
     /// Why sync stopped by itself. Empty unless the status is `Failed`.
     #[serde(skip)]
     pub failure: String,
@@ -74,6 +78,9 @@ pub struct Live {
     /// The ID of the device that a round is running with.
     #[serde(skip)]
     partner: Option<String>,
+    /// How many files the last round with each device could not sync.
+    #[serde(skip)]
+    blocked: BTreeMap<String, usize>,
     /// The IDs of the devices that this one hears or syncs with.
     #[serde(skip)]
     reachable: BTreeSet<String>,
@@ -101,6 +108,10 @@ impl Live {
             Some(time) => format!("Offline · Last synced {time}"),
             None => "Offline".into(),
         }
+    }
+
+    fn blocked(&self) -> usize {
+        self.blocked.values().sum()
     }
 
     // The devices that this one lost sight of.
@@ -139,8 +150,11 @@ impl Live {
             Status::Waiting => {
                 "Open LANSync on your other device, with both on the same network.".into()
             }
-            Status::Synced { conflicts: 1 } => "Choose a version of the file below.".into(),
-            Status::Synced { conflicts: 2.. } => "Choose a version of the files below.".into(),
+            Status::Synced { unresolved: 1.. } => match (self.blocked(), self.choices.len()) {
+                (1.., _) => "Some files could not sync. The recent activity says why.".into(),
+                (0, 1) => "Choose a version of the file below.".into(),
+                (0, _) => "Choose a version of the files below.".into(),
+            },
             _ => match (others.len(), &*away) {
                 (0, _) => "Start sync to connect your other device.".into(),
                 (1, _) => "1 paired device".into(),
@@ -149,6 +163,9 @@ impl Live {
                 (count, away) => format!("{} of {count} devices are offline", away.len()),
             },
         };
+        if !self.warning.is_empty() {
+            text.push_str(&format!("\n{}", self.warning));
+        }
         if !self.last_sync.is_empty() {
             text.push_str(&format!("\nLast sync {}", self.last_sync));
         }
@@ -313,8 +330,9 @@ impl Session {
         Ok(())
     }
 
-    /// Syncs until `stop`, unless that came before this call.
-    pub fn run(self: &Arc<Self>, changed: impl Fn(Status) + Send + Sync + 'static) {
+    /// Syncs until `stop`, unless that came before this call. Reports every new
+    /// status, and whether a round is running.
+    pub fn run(self: &Arc<Self>, changed: impl Fn(Status, bool) + Send + Sync + 'static) {
         let control = {
             let mut run = self.lock();
             if run.live.status != Status::Starting || run.control.is_some() {
@@ -322,8 +340,8 @@ impl Session {
             }
             let session = self.clone();
             let control = Arc::new(Control::new(move |event| {
-                if let Some(status) = session.record(&event) {
-                    changed(status);
+                if let Some((status, busy)) = session.record(&event) {
+                    changed(status, busy);
                 }
             }));
             run.control.insert(control).clone()
@@ -336,6 +354,8 @@ impl Session {
         run.live.status = Status::Paused;
         run.live.partner = None;
         run.live.reachable.clear();
+        run.live.blocked.clear();
+        run.live.warning.clear();
         if let Err(error) = result {
             run.live.status = Status::Failed;
             run.live.failure = sentence(&error);
@@ -354,10 +374,14 @@ impl Session {
         }
     }
 
-    // Returns the status if the event changed it.
-    fn record(&self, event: &Event) -> Option<Status> {
+    // Returns the status, and whether a round is running, if the event changed either.
+    fn record(&self, event: &Event) -> Option<(Status, bool)> {
         let mut run = self.lock();
+        let busy = run.live.partner.is_some();
         let status = run.record(event);
+        let now_busy = run.live.partner.is_some();
+        let changed = status.is_some() || busy != now_busy;
+        let changed = changed.then_some((run.live.status, now_busy));
         // A round can report thousands of files.
         let due = run.saved_at.is_none_or(|at| at.elapsed() > SAVE_INTERVAL);
         let settled = matches!(
@@ -369,7 +393,7 @@ impl Session {
         if due || settled {
             let _ = self.save(&mut run);
         }
-        status
+        changed
     }
 }
 
@@ -408,15 +432,20 @@ impl Run {
                 live.partner = Some(device.id.clone());
                 live.status
             }
-            Event::RoundCompleted { .. } => {
+            Event::RoundCompleted { unresolved } => {
                 live.last_sync = activity::now();
                 if let Some(id) = live.partner.take() {
-                    live.synced.insert(id, live.last_sync.clone());
+                    live.synced.insert(id.clone(), live.last_sync.clone());
+                    live.blocked.insert(id, *unresolved);
                 }
                 Status::Synced {
                     // Earlier rounds can have left some too.
-                    conflicts: live.choices.len(),
+                    unresolved: live.choices.len() + live.blocked(),
                 }
+            }
+            Event::Warning(problem) => {
+                live.warning = problem.iter().map(|_| event.to_string()).collect();
+                live.status
             }
             Event::Progress(progress) => Status::Syncing(*progress),
             Event::Listening { port } => {
@@ -470,7 +499,7 @@ mod tests {
         round("b");
         session.record(&Event::Progress(Progress::default()));
         assert_eq!(states(), ["Online", "Syncing"]);
-        session.record(&Event::RoundCompleted { conflicts: 0 });
+        session.record(&Event::RoundCompleted { unresolved: 0 });
         let time = session.live().last_sync;
         assert_eq!(states(), ["Online".into(), format!("Synced {time}")]);
         let past = Instant::now().checked_sub(RECENT).unwrap();
@@ -509,7 +538,7 @@ mod tests {
         session.record(&Event::Listening { port: 1 });
         assert_eq!(shown(&profile).0, "Looking for devices");
         session.record(&Event::RoundStarted(device("a")));
-        session.record(&Event::RoundCompleted { conflicts: 0 });
+        session.record(&Event::RoundCompleted { unresolved: 0 });
         settle();
         assert_eq!(shown(&profile), ("Synced".into(), "1 paired device".into()));
         age();
@@ -532,7 +561,7 @@ mod tests {
         let copy = "a (conflict from Phone a, ab12)";
         session.record(&Event::Choices(vec![Choice::parse(copy).unwrap()]));
         // The round itself found nothing new.
-        session.record(&Event::RoundCompleted { conflicts: 0 });
+        session.record(&Event::RoundCompleted { unresolved: 0 });
         let choose = "Choose a version of the file below.";
         assert_eq!(
             shown(&profile),
@@ -541,7 +570,7 @@ mod tests {
         // The notification of Android only has the status.
         assert_eq!(
             session.record(&Event::Reachable(vec![])),
-            Some(Status::Waiting)
+            Some((Status::Waiting, false))
         );
         session.record(&Event::RetryScheduled {
             address: "1.2.3.4:5".into(),
@@ -550,6 +579,37 @@ mod tests {
         assert_eq!(shown(&profile).1, waiting);
         profile.address = Some(lansync::parse_address("1.2.3.4").unwrap());
         assert_eq!(shown(&profile).1, "It failed. LANSync keeps trying.");
+    }
+
+    #[test]
+    fn files_that_could_not_sync_and_a_failing_network_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(dir.path().join("state"));
+        let store = Store::open(&dir.path().join("state")).unwrap();
+        store.invite(&dir.path().join("sync"), "here").unwrap();
+        drop(store);
+        let profile = session.profile().unwrap().unwrap();
+        let text = || session.live().explanation(&profile);
+        let round = |id: &str, unresolved| {
+            let started = session.record(&Event::RoundStarted(Device {
+                id: id.into(),
+                name: id.into(),
+            }));
+            assert!(started.is_some_and(|(_, busy)| busy));
+            session.record(&Event::RoundCompleted { unresolved })
+        };
+        session.record(&Event::Listening { port: 1 });
+        let attention = |unresolved| Some((Status::Synced { unresolved }, false));
+        assert_eq!(round("a", 2), attention(2));
+        assert!(text().starts_with("Some files could not sync."));
+        // A round with another device says nothing about these.
+        assert_eq!(round("b", 0), attention(2));
+        assert_eq!(round("a", 0), attention(0));
+        assert!(!text().contains("could not sync"));
+        session.record(&Event::Warning(Some("no network".into())));
+        assert!(text().contains("may not find this one: no network."));
+        session.record(&Event::Warning(None));
+        assert!(!text().contains("no network"));
     }
 
     #[test]
@@ -565,7 +625,7 @@ mod tests {
             }),
             Event::Removed { path: "old".into() },
             Event::Choices(vec![Choice::parse(copy).unwrap()]),
-            Event::RoundCompleted { conflicts: 0 },
+            Event::RoundCompleted { unresolved: 0 },
         ] {
             session.record(&event);
         }

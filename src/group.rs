@@ -1,14 +1,14 @@
 //! The devices that share a folder. Each of them holds the whole list, so any
 //! can invite or remove others, and the group outlives the loss of any device.
-use crate::control::Event;
+use crate::{control::Event, model::Author};
 use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-// Devices exchange the members and the removed ones as a record each, which
-// these fit. Limiting additions means that a removal never has to fail.
+// Devices exchange both lists in every round, so they must not grow forever.
+// Limiting additions means that a removal never has to fail.
 const MAX_MEMBERS: usize = 64;
 const MAX_ADDITIONS: usize = 900;
 const MAX_NAME: usize = 64;
@@ -125,8 +125,8 @@ impl Group {
     }
 
     /// The name of the member that file versions call `author`.
-    pub fn author(&self, author: &str) -> Option<&str> {
-        let member = |member: &&Member| HEXLOWER.encode(&member.device) == author;
+    pub fn author(&self, author: Author) -> Option<&str> {
+        let member = |member: &&Member| Author::of(&member.device) == author;
         self.members.iter().find(member).map(|m| &*m.name)
     }
 

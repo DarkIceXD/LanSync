@@ -1,31 +1,44 @@
 #!/usr/bin/env bash
-# Builds the packages in dist/. Run it in the dev container.
-# usage: packaging/build.sh [linux] [android]   (default: both)
+# Builds packages into dist/.
+# usage: packaging/build.sh [linux] [android] [windows]
+# The dev container builds linux and android, which is the default. Git Bash on Windows builds windows.
 set -euo pipefail
 cd "$(dirname "$0")/../app"
-dist=../dist build=build
-mkdir -p "$dist" "$build"
+export PYTHONUTF8=1
+dist=../dist
 
 linux() {
-    local target=x86_64-unknown-linux-musl
-    cargo build --locked --release --package lansync --target "$target"
-    install -m755 "$(target_dir)/$target/release/lansync" "$dist/lansync"
-    nsh package --target linux
-    cp .nsh/out/LANSync.tar.gz "$dist/LANSync-Linux-x86_64.tar.gz"
+    command_line x86_64-unknown-linux-musl lansync
+    nsh package --target linux --format appimage
+    cp .nsh/out/LANSync-x86_64.AppImage "$dist/"
+}
+
+windows() {
+    # Runs without the Visual C++ runtime, as the app does.
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+    command_line x86_64-pc-windows-msvc lansync.exe
+    rm -f .nsh/out/LANSync-setup.exe # nsh only warns when Inno Setup is missing.
+    nsh package --target windows
+    cp .nsh/out/LANSync-setup.exe "$dist/"
 }
 
 android() {
-    local sdk="$ANDROID_HOME/platforms/android-34/android.jar" classes="$build/classes"
+    local classes=build/classes
     rm -rf "$classes"
     mkdir -p "$classes/assets"
-    javac -Xlint:-options -source 8 -target 8 -bootclasspath "$ANDROID_HOME/build-tools/35.0.0/core-lambda-stubs.jar:$sdk" \
+    javac --release 8 -classpath "$ANDROID_HOME/platforms/android-34/android.jar" \
         -d "$classes" android/src/net/lansync/app/*.java
-    cp "$build/THIRD-PARTY.txt" "$classes/assets/"
-    jar --create --file "$build/android.jar" -C "$classes" .
+    cp build/THIRD-PARTY.txt "$classes/assets/"
+    jar --create --file build/android.jar -C "$classes" .
     signing_key
     NSH_KEYSTORE_PASSWORD=$(<"$keys/password") nsh package --target android \
         --abi arm64-v8a --abi x86_64 --keystore "$keys/lansync.p12" --key-alias lansync
     cp .nsh/out/LANSync.apk "$dist/"
+}
+
+command_line() {
+    cargo build --locked --release --package lansync --target "$1"
+    cp "${CARGO_TARGET_DIR:-../target}/$1/release/$2" "$dist/"
 }
 
 # Android only installs updates signed with the same key, so keep it.
@@ -41,8 +54,9 @@ signing_key() {
     )
 }
 
-target_dir() { cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'; }
-
-python3 ../packaging/notices.py >"$build/THIRD-PARTY.txt"
 (($#)) || set -- linux android
-for target; do "$target"; done
+mkdir -p "$dist" build
+for target; do
+    python3 ../packaging/notices.py "$target" >build/THIRD-PARTY.txt
+    "$target"
+done

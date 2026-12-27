@@ -79,6 +79,26 @@ impl Dashboard {
             .unwrap_or_default()
     }
 
+    /// Says how long the code lasts.
+    fn validity(self) -> String {
+        let expires = self.profile.with(|p| p.as_ref().and_then(|p| p.expires));
+        let until = expires.map_or_else(String::new, activity::time);
+        format!("It works for one device, until {until}.")
+    }
+
+    // Whether the code ran out since the profile was read.
+    fn expired(self) -> bool {
+        let expires = |p: &Option<Profile>| p.as_ref().and_then(|p| p.expires);
+        let expires = self.profile.with_untracked(expires);
+        expires.is_some_and(|at| at <= activity::seconds())
+    }
+
+    /// Whether this device can hand out a code, and did not do so already.
+    fn can_invite(self) -> bool {
+        let joined = |p: &Option<Profile>| p.as_ref().is_some_and(|p| p.joined);
+        self.profile.with(joined) && self.invitation().is_empty()
+    }
+
     fn show(self, sheet: Option<Sheet>) {
         self.error.set(String::new());
         let address = self
@@ -199,6 +219,10 @@ impl Dashboard {
         self.run(self.pair(|store| store.add_device().map(drop)));
     }
 
+    fn cancel_code(self) {
+        self.run(self.change(Store::cancel_invitation));
+    }
+
     fn remove_device(self, device: Device) {
         self.run(async move {
             let title = format!("Remove {}?", device.name);
@@ -245,7 +269,9 @@ impl Dashboard {
     }
 
     fn open_file(self, path: &str) {
-        let file = self.folder_path().join(path);
+        let file = path
+            .split('/')
+            .fold(self.folder_path(), |to, name| to.join(name));
         self.run(platform::open_file(file));
     }
 
@@ -350,7 +376,8 @@ pub(crate) fn screen(session: Arc<Session>) -> impl IntoElement {
     set_interval(Duration::from_millis(450), move || {
         s.update_live();
         let count = s.live.with_untracked(|l| l.device_changes);
-        if count != device_changes.get() && !s.busy.get_untracked() {
+        let changed = count != device_changes.get() || s.expired();
+        if changed && !s.busy.get_untracked() {
             device_changes.replace(count);
             s.run(s.reload());
         }

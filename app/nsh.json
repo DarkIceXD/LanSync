@@ -3,9 +3,10 @@
   "id": "net.lansync.app",
   "version": "0.7.0",
   "build": 14,
-  "nsh": "=0.11.0",
+  "nsh": "=0.11.1",
   "icon": "assets/icon.svg",
   "theme": "assets/theme.json",
+  "assets": ["build/THIRD-PARTY.txt"],
   "rust": ".",
   "root": "App",
   "singleInstance": true,
@@ -34,7 +35,6 @@
       "<provider android:name=\"net.lansync.app.SyncDocuments\" android:authorities=\"net.lansync.app.documents\" android:permission=\"android.permission.MANAGE_DOCUMENTS\" android:exported=\"true\" android:grantUriPermissions=\"true\"><intent-filter><action android:name=\"android.content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
     ]
   },
-  "linux": { "assets": ["build/THIRD-PARTY.txt"] },
   "store": {
     "locales": {
       "en-US": {

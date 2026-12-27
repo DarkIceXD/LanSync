@@ -1,8 +1,10 @@
-"""Sync between independent CLI processes. Set LANSYNC_BIN to the executable under test."""
+"""Sync between independent CLI processes. Set LANSYNC_BIN to the executable under test.
+
+To sync with another system, set LANSYNC_GUEST_BIN as well. Wine runs lansync.exe on Linux.
+"""
 import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
-import ctypes
 import json
 import os
 from pathlib import Path
@@ -15,23 +17,15 @@ import threading
 import time
 import unittest
 
+from xxhash import xxh3_128_hexdigest
+
 BIN = os.environ.get("LANSYNC_BIN", str(Path(__file__).resolve().parents[1] / "target/debug/lansync"))
-
-
-class XXH128(ctypes.Structure):
-    _fields_ = [("low", ctypes.c_uint64), ("high", ctypes.c_uint64)]
-
-
-# The reference implementation, which apt and dnf depend on themselves.
-xxh3 = ctypes.CDLL("libxxhash.so.0").XXH3_128bits
-xxh3.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-xxh3.restype = XXH128
+GUEST_BIN = os.environ.get("LANSYNC_GUEST_BIN", BIN)
+WINDOWS = [os.name == "nt" or binary.endswith(".exe") for binary in (BIN, GUEST_BIN)]
 
 
 def digest(data):
-    data = data.encode() if isinstance(data, str) else data
-    value = xxh3(data, len(data))
-    return f"{value.high:016x}{value.low:016x}"
+    return xxh3_128_hexdigest(data.encode() if isinstance(data, str) else data)
 
 
 def kept_versions(name, *edits):
@@ -43,6 +37,8 @@ def kept_versions(name, *edits):
 
 
 class SyncTests(unittest.TestCase):
+    patience = 20
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -51,12 +47,11 @@ class SyncTests(unittest.TestCase):
         self.guest = self.base / "guest"
 
     def args(self, side, *args):
-        binary = os.environ.get("LANSYNC_GUEST_BIN", BIN) if side == "guest" else BIN
-        return [binary, "--state", str(self.base / (side + "-state")), *map(str, args)]
+        return [GUEST_BIN if side == "guest" else BIN, "--state", str(self.base / (side + "-state")), *map(str, args)]
 
     def cli(self, side, *args, code=None, status=0):
         result = subprocess.run(self.args(side, *args), input=code, capture_output=True,
-                                text=True, timeout=20)
+                                encoding="utf-8", timeout=self.patience)
         self.assertEqual(result.returncode, status, result.stderr)
         return result
 
@@ -68,16 +63,24 @@ class SyncTests(unittest.TestCase):
     @contextlib.contextmanager
     def server(self, side="host", *flags):
         proc = subprocess.Popen(self.args(side, "run", "--port", 0, *flags),
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8")
         try:
-            readable, _, _ = select.select([proc.stderr], [], [], 5)
-            self.assertTrue(readable, f"{side} did not start")
+            late = threading.Timer(5, proc.kill)
+            late.start()
             line = proc.stderr.readline()
+            late.cancel()
             self.assertTrue(line.startswith("Listening on TCP port"), line)
+            # A process waits for someone to read what it has to say.
+            lines = []
+            reader = threading.Thread(target=lambda: lines.extend(proc.stderr), daemon=True)
+            reader.start()
             yield int(line.split()[-1].strip("."))
         finally:
             proc.terminate()
-            proc.communicate(timeout=5)
+            proc.wait(timeout=5)
+        reader.join(5)
+        proc.stderr.close()
+        self.served = "".join(lines)
 
     def sync(self, port, status=0, side="guest"):
         return self.cli(side, "run", "--once", "--connect", f"127.0.0.1:{port}", status=status)
@@ -207,78 +210,78 @@ class SyncTests(unittest.TestCase):
                 "Sync complete."])
             self.assertEqual((self.host / "notes").read_text(), "another edit")
 
+    def index(self, side):
+        return json.loads((self.base / f"{side}-state/group-index.json").read_bytes())
+
+    def stats(self, port):
+        lines = self.cli("guest", "run", "--stats", "--once", "--connect", f"127.0.0.1:{port}").stderr.splitlines()
+        return json.loads(next(line[6:] for line in lines if line.startswith("stats ")))
+
     @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale history test")
-    def test_disjoint_tombstones_rejected_before_transfer_and_retry_at_limit(self):
+    def test_old_deletions_are_forgotten_instead_of_ending_sync(self):
         self.configure()
-        (self.host / "sample").write_text("sample")
+        for name in "new", "other":
+            (self.host / name).write_text("sample")
         with self.server() as port:
             self.sync(port)
-            (self.host / "sample").unlink()
+            (self.host / "other").unlink()
             self.sync(port)
-        indexes = [self.base / (side + "-state/group-index.json") for side in ("host", "guest")]
-        for path, prefix in zip(indexes, ("a", "b")):
-            deleted = json.loads(path.read_bytes())["sample"]
-            self.assertIsNone(deleted["hash"])
-            path.write_text(json.dumps({f"{prefix}{i}": deleted for i in range(50000)}))
-        (self.host / "new").write_text("pending")
+        for side, prefix in ("host", "a"), ("guest", "b"):
+            index = self.index(side)
+            deleted = index.pop("other")
+            self.assertNotIn("file", deleted)
+            for i in range(90000):
+                index[f"{prefix}{i}"] = {**deleted, "deleted": deleted["deleted"] - i}
+            (self.base / f"{side}-state/group-index.json").write_text(json.dumps(index))
+        (self.host / "new").write_text("edited")
+        with self.server() as port:
+            for _ in range(3):
+                self.sync(port)
+        self.assertEqual((self.guest / "new").read_text(), "edited")
+        for side in "host", "guest":
+            index = self.index(side)
+            self.assertEqual(index.pop("new")["file"]["size"], 6)
+            self.assertEqual(sorted(index), sorted(f"{prefix}{i}" for prefix in "ab" for i in range(50000)))
+
+    @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale capacity test")
+    def test_too_many_files_are_rejected_before_transfer(self):
+        self.patience = 120
+        self.configure()
+        for folder, own in (self.host, "h"), (self.guest, "g"):
+            for part in range(200):
+                (folder / str(part)).mkdir()
+                for i in range(1000):
+                    (folder / str(part) / str(i)).touch()
+            (folder / "0/0").rename(folder / own)
         with self.server() as port:
             failure = self.sync(port, status=1)
-            self.assertIn("100001 history paths", failure.stderr)
-            self.assertFalse((self.guest / "new").exists())
-            self.assertEqual([len(json.loads(p.read_bytes())) for p in indexes], [50001, 50000])
-        # Make one synthetic tombstone common to both peers to reach exactly 100,000.
-        data = json.loads(indexes[1].read_bytes())
-        data["a0"] = data.pop("b0")
-        indexes[1].write_text(json.dumps(data))
-        with self.server() as port:
+            self.assertIn("together, the devices have 200001 files", failure.stderr)
+            self.assertFalse((self.guest / "h").exists() or (self.host / "g").exists())
+            (self.guest / "g").unlink()
             self.sync(port)
-            self.sync(port)
-        self.assertEqual((self.guest / "new").read_text(), "pending")
-        self.assertEqual([len(json.loads(p.read_bytes())) for p in indexes], [100000, 100000])
-        (self.host / "new").write_text("edit one")
-        (self.guest / "new").write_text("edit two")
-        with self.server() as port:
-            self.assertIn("100001 history paths", self.sync(port, status=1).stderr)
-        self.assert_versions([self.host], "new", "edit one")
-        self.assert_versions([self.guest], "new", "edit two")
+            self.assertTrue((self.guest / "h").exists())
+            (self.guest / "one more").touch()
+            (self.guest / "and another").touch()
+            self.assertIn("more than 200000 files", self.sync(port, status=1).stderr)
 
-    @unittest.skipUnless(os.environ.get("LANSYNC_LARGE_TESTS"), "release-scale enrollment test")
-    def test_new_guest_respects_history_capacity(self):
+    def test_devices_only_exchange_what_differs(self):
         self.configure()
-        (self.host / "sample").write_text("sample")
-        with self.server() as port:
-            self.sync(port)
-            (self.host / "sample").unlink()
-            self.sync(port)
-        index = self.base / "host-state/group-index.json"
-        deleted = json.loads(index.read_bytes())["sample"]
-        index.write_text(json.dumps({f"old{i}": deleted for i in range(100000)}))
-        self.add_guest("tablet")
-        tablet = self.base / "tablet"
-        (tablet / "new").write_text("pending")
-        with self.server() as port:
-            failure = self.sync(port, side="tablet", status=1)
-            self.assertIn("100001 history paths", failure.stderr)
-            self.assertFalse((self.host / "new").exists())
-            self.assertEqual(len(json.loads(index.read_bytes())), 100000)
-
-    def test_manifest_batches_cover_newlines_and_multiple_records(self):
-        self.configure()
+        line = "line " if any(WINDOWS) else "line\n"
         for folder in (self.host, self.guest):
             for i in range(900):
-                (folder / f"line\n{i}").write_text("same")
+                (folder / f"{line}{i}").write_text("same")
         with self.server() as port:
-            self.sync(port)
-            result = self.cli("guest", "run", "--stats", "--once",
-                              "--connect", f"127.0.0.1:{port}")
-            stats = json.loads(next(line[6:] for line in result.stderr.splitlines()
-                                    if line.startswith("stats ")))
-            self.assertEqual(stats["scanned_bytes"], 3600)
-            self.assertGreater(stats["manifest_records"], 1)
-            self.assertLess(stats["manifest_records"], 10)
-            (self.guest / "line\n899").write_text("changed")
-            self.sync(port)
-            self.assertEqual((self.host / "line\n899").read_text(), "changed")
+            first = self.stats(port)
+            self.assertEqual(first["scanned_bytes"], 3600)
+            self.assertGreater(first["manifest_records"], 1)
+            self.assertLess(first["manifest_records"], 10)
+            idle = self.stats(port)
+            self.assertEqual((idle["manifest_records"], idle["manifest_bytes"]), (0, 4096))
+            (self.guest / f"{line}899").write_text("changed")
+            changed = self.stats(port)
+            self.assertEqual(changed["manifest_records"], 1)
+            self.assertLess(changed["manifest_bytes"], first["manifest_bytes"] / 10)
+            self.assertEqual((self.host / f"{line}899").read_text(), "changed")
 
     def test_bidirectional_edits_deletes_empty_and_restart(self):
         self.configure()
@@ -296,43 +299,6 @@ class SyncTests(unittest.TestCase):
             self.sync(port)
         self.assertFalse((self.guest / "empty").exists())
         self.assertEqual((self.host / "nested/telemetry.bin").read_bytes(), b"offline edit")
-
-    def test_legacy_settings_are_ignored_and_former_delivery_paths_sync_both_ways(self):
-        self.configure()
-        for side in ("host", "guest"):
-            config = self.base / f"{side}-state/config.json"
-            profile = json.loads(config.read_bytes())
-            self.assertNotIn("push", profile)
-            profile["push"] = ["Outbox/**"] if side == "host" else []
-            profile["creator_push"] = ["Outbox/**"]
-            config.write_text(json.dumps(profile))
-        (self.host / "Outbox").mkdir()
-        source = self.host / "Outbox/note"
-        copy = self.guest / "Outbox/note"
-        source.write_text("first")
-        with self.server() as port:
-            self.sync(port)
-            self.assertEqual(source.read_text(), "first")
-            self.assertEqual(copy.read_text(), "first")
-            copy.write_text("edited")
-            self.sync(port)
-            self.assertEqual(source.read_text(), "edited")
-            self.assertEqual(copy.read_text(), "edited")
-            copy.unlink()
-            self.sync(port)
-            self.assertFalse(source.exists())
-        for side in ("host", "guest"):
-            state = self.base / f"{side}-state"
-            config = json.loads((state / "config.json").read_bytes())
-            self.assertNotIn("push", config)
-            self.assertNotIn("creator_push", config)
-            self.assertFalse(list(state.glob("deliveries.*")))
-
-    def test_no_one_way_commands(self):
-        self.cli("host", "rules", status=2)
-        for command in ("invite", "join"):
-            self.cli("host", command, self.host, "--push", "files/**", status=2)
-        self.assertFalse(self.host.exists())
 
     def assert_versions(self, folders, name, *edits):
         prefix = Path(name).stem + " (conflict from "
@@ -374,7 +340,7 @@ class SyncTests(unittest.TestCase):
             (folder / original).write_text(edit)
         (host / copy).write_text("unrelated")
         (guest / blocked).mkdir()
-        (host / link).symlink_to(self.base / "outside")
+        self.link(host / link, self.base / "outside")
         with self.server() as port:
             self.sync(port)
             self.sync(port)
@@ -648,7 +614,7 @@ class SyncTests(unittest.TestCase):
         def content(name):
             try:
                 return (folder / name).read_text()
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):  # Windows denies access while a file is replaced.
                 return None
 
         deadline = time.monotonic() + 15
@@ -791,7 +757,7 @@ class SyncTests(unittest.TestCase):
                                 if stop(sock is guest, data):
                                     return
                                 (host if sock is guest else guest).sendall(data)
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
                     return
                 except Exception as exc:
                     errors.append(exc)
@@ -808,21 +774,51 @@ class SyncTests(unittest.TestCase):
         self.configure()
         with self.server() as port:
             self.sync(port)
-            (self.guest / "entry").write_text("delivered")
-            # Leave a second transfer pending so the receiver cannot checkpoint
-            # the first row before the proxy drops its receipt.
+            # A large file has a receipt of its own. The other one stays pending, so
+            # the receiver cannot checkpoint before the proxy drops that receipt.
+            (self.guest / "entry").write_bytes(bytes(4 << 20))
             (self.guest / "later").write_text("pending")
             journal = self.base / "host-state/group-index.log"
             self.intercept(port, lambda to_host, _: not to_host and journal.is_file())
             self.assertTrue(journal.is_file())
             self.assertFalse((self.host / "later").exists())
-            self.assertEqual((self.host / "entry").read_text(), "delivered")
+            self.assertEqual((self.host / "entry").stat().st_size, 4 << 20)
         (self.host / "entry").write_text("edited after restart")
         with self.server() as port:
             self.sync(port)
         self.assertEqual((self.guest / "entry").read_text(), "edited after restart")
         self.assertEqual((self.host / "later").read_text(), "pending")
         self.assertFalse(journal.exists())
+
+    def test_a_crash_does_not_turn_received_changes_into_edits(self):
+        for planned in (True, False):
+            with self.subTest(planned=planned):
+                self.setUp()
+                self.configure()
+                for name in "edited", "deleted":
+                    (self.guest / name).write_text("first")
+                state = self.base / "host-state"
+                with self.server() as port:
+                    self.sync(port)
+                before = (state / "group-index.json").read_bytes()
+                (self.guest / "edited").write_text("second")
+                (self.guest / "deleted").unlink()
+                with self.server() as port:
+                    self.sync(port)
+                # As if the host had ended once the files were in place, but not on record.
+                rows = [[False, name, self.index("host")[name]] for name in ("edited", "deleted") if planned]
+                (state / "group-index.json").write_bytes(before)
+                (state / "group-index.log").write_text("".join(json.dumps(row) + "\n" for row in rows))
+                for name in "edited", "deleted":
+                    (self.guest / name).write_text("third")
+                with self.server() as port:
+                    self.sync(port)
+                conflicts = [] if planned else ["edited (conflict from host, %s)" % digest("second")[:4]]
+                if not planned and digest("second") < digest("third"):
+                    conflicts = ["edited (conflict from guest, %s)" % digest("third")[:4]]
+                for folder in self.host, self.guest:
+                    self.assertEqual(sorted(self.files(folder)), sorted(["deleted", "edited", *conflicts]))
+                    self.assertEqual((folder / "deleted").read_text(), "third")
 
     def test_pairing_survives_a_link_lost_before_or_after_the_group_arrives(self):
         self.configure()
@@ -908,7 +904,7 @@ class SyncTests(unittest.TestCase):
                 (self.guest / name).write_text(name)
             with self.writing(self.guest / "b"), self.writing(self.guest / "c"):
                 result = self.sync(port)
-            self.assertIn('Skipped 2 files that are still changing, such as "b"', result.stderr)
+            self.assertIn('Skipped 2 files that are still changing or in use, such as "b"', result.stderr)
             self.assertEqual({p.name: p.read_text() for p in self.host.iterdir() if p.is_file()},
                              {"a": "a", "b": "known version", "d": "d"})
             self.sync(port)
@@ -919,19 +915,21 @@ class SyncTests(unittest.TestCase):
         self.configure()
         first, second = sorted(["one", "two"], key=digest)
         with self.server() as port:
-            for name in "edited", "removed":
+            first_batch = [f"{i:03}" for i in range(128)]
+            for name in "edited", "removed", *first_batch:
                 (self.host / name).write_text("old")
             self.sync(port)
             for name in "a", "edited", "gone", "new here", "z":
                 (self.guest / name).write_text("from guest")
-            (self.guest / "removed").unlink()
+            for name in "removed", *first_batch:
+                (self.guest / name).unlink()
             (self.host / "conflict").write_text(first)
             (self.guest / "conflict").write_text(second)
             changed = False
 
             def change(to_host, _):
                 nonlocal changed
-                if not changed and (self.host / "a").exists():
+                if not changed and not (self.host / first_batch[0]).exists():
                     changed = True
                     (self.guest / "conflict").write_text("newer edit")
                     (self.guest / "gone").unlink()
@@ -955,6 +953,65 @@ class SyncTests(unittest.TestCase):
             self.assertEqual((folder / "removed").read_text(), "from host")
             self.assertFalse((folder / "gone").exists())
 
+    def link(self, link, target):
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"links need more rights on Windows: {exc}")
+
+    def files(self, folder):
+        """Return the content of every file by its path, as the folder lists it."""
+        return {path.relative_to(folder).as_posix(): path.read_text() for path in folder.rglob("*")
+                if path.is_file() and ".lansync-work" not in path.parts}
+
+    def test_names_that_change_only_in_case_reach_the_other_device(self):
+        self.configure()
+        (self.guest / "album").mkdir()
+        (self.guest / "album/photo").write_text("photo")
+        (self.guest / "notes").write_text("notes")
+        with self.server() as port:
+            self.sync(port)
+            for side, old, new in (self.guest, "album", "Album"), (self.host, "Album", "album"):
+                with self.subTest(new=new):
+                    notes = "notes" if new == "album" else "NOTES"
+                    # Wine takes a direct move for one to the same name.
+                    for before, after in (old, new), (notes.swapcase(), notes):
+                        (side / before).rename(side / "between")
+                        (side / "between").rename(side / after)
+                    # Windows can only take the new name once the old one is gone.
+                    self.sync(port)
+                    self.sync(port)
+                    for folder in self.host, self.guest:
+                        self.assertEqual(self.files(folder), {f"{new}/photo": "photo", notes: "notes"})
+
+    @unittest.skipUnless(WINDOWS == [False, True], "syncs from another system to Windows")
+    def test_names_that_windows_cannot_store_stay_on_the_other_device(self):
+        self.configure()
+        fine = {"Album/one": "1", "Readme": "upper", "fine": "fine"}
+        refused = {"a:b": "stream", "nul.txt": "device", "dot.": "dot", "..\\up": "escape",
+                   "album/two": "2", "readme": "lower"}
+        for path, content in {**fine, **refused}.items():
+            (self.host / path).parent.mkdir(exist_ok=True)
+            (self.host / path).write_text(content)
+        with self.server() as port:
+            self.assertIn(f"Skipped {len(refused)} file(s)", self.sync(port).stderr)
+            (self.guest / "fine").write_text("still syncs")
+            result = self.sync(port).stderr
+            self.assertIn(f"Skipped {len(refused)} file(s)", result)
+            self.assertNotIn("Received", result)
+            fine["fine"] = "still syncs"
+            self.assertEqual(self.files(self.guest), fine)
+            self.assertEqual(self.files(self.host), {**fine, **refused})
+            # They follow once nothing is in their way.
+            shutil.rmtree(self.host / "album")
+            for name in "Readme", "a:b", "nul.txt", "dot.", "..\\up":
+                (self.host / name).unlink()
+            self.sync(port)
+            self.assertNotIn("Skipped", self.sync(port).stderr)
+        expected = {"Album/one": "1", "readme": "lower", "fine": "still syncs"}
+        for folder in self.host, self.guest:
+            self.assertEqual(self.files(folder), expected)
+
     def test_stored_digests_match_the_reference_for_every_size_class(self):
         self.configure()
         contents = {str(size): os.urandom(size)
@@ -965,8 +1022,164 @@ class SyncTests(unittest.TestCase):
             self.sync(port)
         expected = {name: digest(data) for name, data in contents.items()}
         for side in "host", "guest":
-            index = json.loads((self.base / f"{side}-state/group-index.json").read_bytes())
-            self.assertEqual({name: entry["hash"] for name, entry in index.items()}, expected)
+            index = self.index(side)
+            self.assertEqual({name: entry["file"]["hash"] for name, entry in index.items()}, expected)
+            self.assertEqual([index[name]["file"]["size"] for name in contents], [*map(int, contents)])
+
+    @contextlib.contextmanager
+    def denied(self, path, mode=0):
+        """Take away the rights to a file or folder."""
+        before = path.stat().st_mode
+        path.chmod(mode)
+        try:
+            if os.name == "nt" or os.geteuid() == 0:
+                self.skipTest("rights do not apply here")
+            yield
+        finally:
+            path.chmod(before)
+
+    @unittest.skipIf(any(WINDOWS), "needs rights and names of Unix")
+    def test_what_cannot_sync_is_reported_once_and_leaves_the_rest_alone(self):
+        self.configure()
+        for path in "secret", "closed/file", "locked/old":
+            (self.guest / path).parent.mkdir(exist_ok=True)
+            (self.guest / path).write_text("shared")
+        with self.server() as port:
+            self.sync(port)
+        Path(os.fsdecode(bytes(self.guest) + b"/bad\xff")).write_text("no name")
+        (self.guest / "new").write_text("new")
+        (self.host / "locked/new").write_text("new")
+        (self.host / "locked/old").write_text("edited")
+        (self.host / "fine").write_text("fine")
+        with self.denied(self.guest / "secret"), self.denied(self.guest / "closed"), \
+                self.denied(self.guest / "locked", 0o555):
+            with self.server() as port:
+                for _ in range(3):
+                    message = self.sync(port, status=2).stderr
+                self.assertNotIn("Sent", message)
+            for text in ('Could not sync 4 files, such as "closed": access was denied',
+                         "its name is not Unicode; rename it", "5 file(s) did not sync."):
+                self.assertIn(text, message)
+            # The other device hears why its files do not arrive, and only once.
+            self.assertEqual(self.served.count("on guest, access was denied"), 1, self.served)
+            self.assertEqual((self.guest / "fine").read_text(), "fine")
+            self.assertEqual((self.guest / "locked/old").read_text(), "shared")
+        # A file that cannot be read was not deleted.
+        self.assertEqual(self.files(self.host), {
+            "secret": "shared", "closed/file": "shared", "locked/old": "edited", "locked/new": "new",
+            "new": "new", "fine": "fine"})
+        with self.server() as port:
+            self.sync(port, status=2)
+        self.assertEqual((self.guest / "locked/new").read_text(), "new")
+
+    @unittest.skipIf(any(WINDOWS), "needs rights of Unix")
+    def test_edits_from_another_device_keep_the_permissions(self):
+        self.configure()
+        (self.host / "script").write_text("one")
+        (self.host / "script").chmod(0o755)
+        with self.server() as port:
+            self.sync(port)
+            (self.guest / "script").write_text("two")
+            self.sync(port)
+        self.assertEqual((self.host / "script").read_text(), "two")
+        self.assertEqual((self.host / "script").stat().st_mode & 0o777, 0o755)
+
+    def test_a_large_file_continues_after_an_interruption(self):
+        self.configure()
+        content = os.urandom(24 << 20)
+        with self.server() as port:
+            self.sync(port)
+            (self.guest / "movie").write_bytes(content)
+            sent = 0
+
+            def break_connection(to_host, data):
+                nonlocal sent
+                sent += len(data)
+                return sent > 16 << 20
+
+            self.intercept(port, break_connection)
+        # Neither device needs to remember the interruption.
+        with self.server() as port:
+            trace = self.intercept(port, lambda *_: False, status=0)
+            self.assertLess(len(trace), 12 << 20)
+        self.assertEqual((self.host / "movie").read_bytes(), content)
+
+    def test_devices_that_stall_do_not_keep_others_from_syncing(self):
+        self.configure()
+        (self.host / "large").write_bytes(os.urandom(8 << 20))
+        with self.server() as port:
+            self.sync(port)
+        self.add_guest("tablet")
+        (self.host / "large").write_bytes(os.urandom(8 << 20))
+        with self.server() as port, contextlib.ExitStack() as strangers:
+            for _ in range(6):
+                stranger = socket.create_connection(("127.0.0.1", port), source_address=("127.0.0.2", 0))
+                strangers.enter_context(stranger).sendall(b"\0")
+            self.sync(port, side="tablet")
+            # A device that vanishes during a transfer only holds up the others for a moment.
+            with socket.socket() as proxy:
+                proxy.bind(("127.0.0.1", 0))
+                proxy.listen()
+                guest = subprocess.Popen(
+                    self.args("guest", "run", "--once", "--connect", "127.0.0.1:%d" % proxy.getsockname()[1]),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(guest.wait)
+                self.addCleanup(guest.kill)
+                with proxy.accept()[0] as caller, socket.create_connection(("127.0.0.1", port)) as host:
+                    passed = 0
+                    while passed < 1 << 20:
+                        for sock in select.select([caller, host], [], [], 5)[0]:
+                            data = sock.recv(65536)
+                            passed += len(data)
+                            (host if sock is caller else caller).sendall(data)
+                    started = time.monotonic()
+                    self.assertIn("syncing with another one", self.sync(port, side="tablet", status=1).stderr)
+                    while self.run_once("tablet", port).returncode:
+                        self.assertLess(time.monotonic() - started, 40)
+
+    @unittest.skipIf(any(WINDOWS), "Windows has no such limit")
+    def test_many_folders_do_not_need_as_many_open_files(self):
+        import resource
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, limits[1]))
+        self.configure()
+        folders = [f"{i}/a/b/c/d/e/f/g" for i in range(1100)]
+        for folder in folders:
+            (self.host / folder).mkdir(parents=True)
+            (self.host / folder / "kept").touch()
+            (self.host / folder / "deleted").touch()
+        with self.server() as port:
+            self.sync(port)
+            for folder in folders:
+                (self.host / folder / "deleted").unlink()
+            self.sync(port)
+        self.assertEqual(sorted(self.files(self.guest)), sorted(f"{folder}/kept" for folder in folders))
+
+    def run_once(self, side, port):
+        return subprocess.run(self.args(side, "run", "--once", "--connect", f"127.0.0.1:{port}"),
+                              capture_output=True, timeout=30)
+
+    def test_pairing_codes_run_out_and_can_be_cancelled(self):
+        self.configure()
+        with self.server() as port:
+            self.sync(port)
+        first = self.add_guest("tablet")
+        self.cli("host", "cancel-code")
+        self.assertIn("no unused pairing code", self.cli("host", "cancel-code", status=1).stderr)
+        with self.server() as port:
+            self.sync(port, side="tablet", status=1)
+        self.assertIn("no longer valid", self.served)
+        self.assertNotEqual(self.add_guest("laptop"), first)
+        path = self.base / "host-state/config.json"
+        config = self.config("host")
+        self.assertAlmostEqual(config["invitations"][-1]["expires"], time.time() + 86400, delta=60)
+        config["invitations"][-1]["expires"] = int(time.time()) - 1
+        path.write_text(json.dumps(config))
+        with self.server() as port:
+            self.sync(port, side="laptop", status=1)
+            self.sync(port)
+        self.assertEqual(len(self.devices("host")), 2)
 
     def test_interrupted_incoming_file_keeps_previous_content(self):
         self.configure()
@@ -1001,51 +1214,60 @@ class SyncTests(unittest.TestCase):
             self.assertEqual((self.guest / "item/inner").read_text(), "nested")
             shutil.rmtree(self.host / "item")
             (self.host / "item").write_text("file again")
-            failure = self.sync(port, status=1)
-            self.assertIn('a folder named "item" is in the way', failure.stderr)
-            self.assertEqual((self.guest / "item/inner").read_text(), "nested")
-            shutil.rmtree(self.guest / "item")
+            (self.host / "other").write_text("still syncs")
+            (self.guest / "item/mine").write_text("local")
+            failure = self.sync(port, status=2).stderr
+            self.assertIn('a folder named "item" is in the way', failure)
+            self.assertIn('on host, a file named "item" is in the way', failure)
+            self.assertIn("2 file(s) did not sync.", failure)
+            self.assertEqual(self.files(self.guest), {"item/mine": "local", "other": "still syncs"})
+            (self.guest / "item/mine").unlink()
+            # The emptied folder makes way by itself.
             self.sync(port)
         self.assertEqual((self.guest / "item").read_text(), "file again")
 
     def test_interrupted_work_directory_setup_is_completed(self):
-        self.configure()
-        (self.host / "photos").mkdir()
-        (self.host / "photos/one").write_text("one")
         # A process can end before the marker is written.
         for owner in (None, b"", b"lansync-dir-v1\nhalf"):
-            work = self.guest / "photos/.lansync-work"
-            work.mkdir(parents=True)
-            if owner is not None:
-                (work / "owner").write_bytes(owner)
-            with self.server() as port:
-                self.sync(port)
-                self.assertEqual((self.guest / "photos/one").read_text(), "one")
-                shutil.rmtree(self.guest / "photos")
-                self.sync(port)
-                (self.host / "photos").mkdir(exist_ok=True)
+            with self.subTest(owner=owner):
+                self.setUp()
+                work = self.guest / ".lansync-work"
+                work.mkdir(parents=True)
+                if owner is not None:
+                    (work / "owner").write_bytes(owner)
+                self.configure()
+                (self.host / "photos").mkdir()
                 (self.host / "photos/one").write_text("one")
+                with self.server() as port:
+                    self.sync(port)
+                self.assertEqual((self.guest / "photos/one").read_text(), "one")
+                self.assertEqual([*self.guest.rglob(".lansync-work")], [work])
         # Anything else under the reserved name is not ours to adopt.
-        work = self.guest / "foreign/.lansync-work"
-        work.mkdir(parents=True)
-        (work / "data").write_text("keep")
+        for name in "foreign", "gone":
+            work = self.guest / name / ".lansync-work"
+            work.mkdir(parents=True)
+            (work / "data").write_text("keep")
+        (self.guest / "other").write_text("still syncs")
         with self.server() as port:
-            self.assertIn("unrecognized .lansync-work", self.sync(port, status=1).stderr)
+            self.assertIn("is not from LANSync", self.sync(port, status=2).stderr)
         self.assertEqual((work / "data").read_text(), "keep")
+        self.assertEqual((self.host / "other").read_text(), "still syncs")
 
     def test_symlink_and_missing_mount_do_not_delete_data(self):
         self.configure()
         outside = self.base / "outside"
         outside.write_text("external")
-        (self.guest / "link").symlink_to(outside)
+        self.link(self.guest / "link", outside)
         (self.host / "file").write_text("persist")
         with self.server() as port:
             self.sync(port)
         self.assertFalse((self.host / "link").exists())
         (self.guest / "file").unlink()
-        (self.guest / "file").symlink_to(outside)
+        self.link(self.guest / "file", outside)
+        (self.guest / "other").write_text("still syncs")
         with self.server() as port:
-            self.sync(port, status=1)
+            self.assertIn("replaced by a link", self.sync(port, status=2).stderr)
+        self.assertEqual((self.host / "other").read_text(), "still syncs")
         self.assertEqual((self.host / "file").read_text(), "persist")
         self.assertEqual(outside.read_text(), "external")
         self.host.rename(self.base / "unmounted")

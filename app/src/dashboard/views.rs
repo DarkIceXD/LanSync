@@ -160,11 +160,26 @@ fn invitation(s: Dashboard) -> impl IntoElement {
         move || s.busy.get(),
         move || s.copy(),
     );
+    let cancel = ui::button(
+        "Cancel code",
+        Secondary,
+        move || s.busy.get(),
+        move || s.cancel_code(),
+    );
     ui::card(Icon::Code, "Pairing code")
-        .child(ui::note(
-            "Enter this code in LANSync on the new device, with both on the same network.",
-        ))
-        .child(ui::actions().items_center().child(code).child(copy))
+        .child(ui::note(move || {
+            format!(
+                "Enter this code in LANSync on the new device, with both on the same network. {}",
+                s.validity(),
+            )
+        }))
+        .child(
+            ui::actions()
+                .items_center()
+                .child(code)
+                .child(copy)
+                .child(cancel),
+        )
 }
 
 // A pair of cards shares the available width and wraps in reading order on phones.
@@ -302,7 +317,7 @@ fn device_settings(s: Dashboard) -> impl IntoElement {
             ui::actions()
                 .mt(Length::Auto)
                 .child(when(
-                    move || s.connected() && s.invitation().is_empty(),
+                    move || s.can_invite(),
                     move || ui::button("Add device", Secondary, busy, move || s.add_device()),
                 ))
                 .child(ui::button("Connection", Secondary, busy, move || {

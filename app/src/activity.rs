@@ -1,5 +1,6 @@
 //! What sync did to files and devices, in words that need no knowledge of how sync works.
-use lansync::{Choice, Event};
+use crate::session::sentence;
+use lansync::{Choice, Event, Reason};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -8,6 +9,17 @@ const LIMIT: usize = 10;
 /// Sync can stay idle for days, so a time alone is ambiguous.
 pub fn now() -> String {
     chrono::Local::now().format("%b %-d, %H:%M").to_string()
+}
+
+/// As `now`, for a time in seconds since 1970.
+pub fn time(seconds: u64) -> String {
+    let time = chrono::DateTime::from_timestamp(seconds as i64, 0).unwrap_or_default();
+    let time = time.with_timezone(&chrono::Local);
+    time.format("%b %-d, %H:%M").to_string()
+}
+
+pub fn seconds() -> u64 {
+    chrono::Utc::now().timestamp() as u64
 }
 
 /// Names a file for people: apart from its folder, and in words if it is a second version.
@@ -43,7 +55,8 @@ pub enum Kind {
     Chosen,
     ChosenThere,
     Skipped,
-    Unresolved,
+    Unsupported,
+    Blocked,
     Paired,
     Added,
     Removed,
@@ -56,7 +69,7 @@ impl Kind {
 
     /// Every round reports these again until they are settled.
     fn repeats(self) -> bool {
-        matches!(self, Self::Skipped | Self::Unresolved)
+        matches!(self, Self::Skipped | Self::Unsupported | Self::Blocked)
     }
 }
 
@@ -71,6 +84,9 @@ pub struct Entry {
     /// The device that the files came from or went to.
     peer: String,
     count: usize,
+    /// Why the files are blocked.
+    #[serde(default)]
+    reason: String,
     time: String,
 }
 
@@ -94,7 +110,7 @@ impl Entry {
             Kind::ChosenThere => format!("Chose a version of {files} on {peer}"),
             Kind::Recovered => format!("Saved an extra copy of {files}"),
             Kind::Skipped => format!("Skipped {files} for now"),
-            Kind::Unresolved => format!("Could not sync {files}"),
+            Kind::Unsupported | Kind::Blocked => format!("Could not sync {files}"),
             Kind::Paired => format!("Paired with {name}"),
             Kind::Added => format!("{name} was added on another device"),
             Kind::Removed => format!("{name} was removed on another device"),
@@ -115,8 +131,11 @@ impl Entry {
             Kind::Recovered => {
                 "Changed during sync. The copy’s name starts with “lansync-recovered”."
             }
-            Kind::Skipped => "Still changing. Syncs once that stops.",
-            Kind::Unresolved => "Edited on two devices. Rename one version to sync it.",
+            Kind::Skipped => "Still changing or in use. Syncs once that stops.",
+            Kind::Unsupported => {
+                "One of the devices does not allow the name, or another one differs only in upper and lower case. Rename it to sync it."
+            }
+            Kind::Blocked => &self.reason,
             _ => "",
         };
         details([&self.time, &files, reason])
@@ -153,8 +172,18 @@ impl Activity {
             Event::ConflictResolved { path, copy } if copy.is_some() => (Kind::KeptBoth, path, 1),
             Event::ConflictResolved { path, .. } => (Kind::Restored, path, 1),
             Event::Recovered { name, .. } => (Kind::Recovered, name, 1),
-            Event::Skipped { path, count } => (Kind::Skipped, path, *count),
-            Event::Conflict { path, .. } => (Kind::Unresolved, path, 1),
+            Event::Skipped {
+                path,
+                count,
+                reason,
+            } => match reason {
+                Reason::Changing => (Kind::Skipped, path, *count),
+                Reason::Name => (Kind::Unsupported, path, *count),
+                Reason::Blocked(reason) => {
+                    let reason = format!("{}.", sentence(reason));
+                    return self.insert(Kind::Blocked, path, *count, reason);
+                }
+            },
             Event::Paired { name } => (Kind::Paired, name, 1),
             Event::DeviceAdded { name } => (Kind::Added, name, 1),
             Event::DeviceRemoved { name } => (Kind::Removed, name, 1),
@@ -169,8 +198,9 @@ impl Activity {
                 self.next_round();
                 return;
             }
-            // The status covers these.
+            // The status covers these, and strangers are none of the user's business.
             Event::Warning(_)
+            | Event::CallRefused { .. }
             | Event::Reachable(_)
             | Event::Choices(_)
             | Event::Progress(_)
@@ -184,6 +214,10 @@ impl Activity {
     }
 
     pub fn add(&mut self, kind: Kind, name: &str, count: usize) {
+        self.insert(kind, name, count, String::new());
+    }
+
+    fn insert(&mut self, kind: Kind, name: &str, count: usize, reason: String) {
         let mut entry = Entry {
             id: self.next_id,
             round: self.round,
@@ -191,10 +225,12 @@ impl Activity {
             name: name.to_owned(),
             peer: self.peer.clone(),
             count,
+            reason,
             time: now(),
         };
         let former = self.entries.iter().position(|former| {
             former.kind == kind
+                && former.reason == entry.reason
                 && !kind.is_device()
                 && (former.round == self.round || kind.repeats())
         });
@@ -253,7 +289,7 @@ mod tests {
         activity.record(&Event::Removed { path: "old".into() });
         activity.record(&received("photos/2026/city.jpg"));
         activity.record(&received("plan.txt"));
-        activity.record(&Event::RoundCompleted { conflicts: 0 });
+        activity.record(&Event::RoundCompleted { unresolved: 0 });
         for path in ["plan.txt", "list"] {
             activity.record(&Event::Sent { path: path.into() });
         }
@@ -297,31 +333,44 @@ mod tests {
         let skipped = |path: &str, count| Event::Skipped {
             path: path.into(),
             count,
+            reason: Reason::Changing,
+        };
+        let blocked = |path: &str, reason: &str| Event::Skipped {
+            path: path.into(),
+            count: 1,
+            reason: Reason::Blocked(reason.into()),
         };
         for _ in 0..50 {
             activity.record(&skipped("video.mp4", 1));
             // The transfer met the file that the scan already skipped.
             activity.record(&skipped("video.mp4", 1));
-            activity.record(&Event::Conflict {
-                path: "notes".into(),
-                reason: "no safe name available for a conflict copy".into(),
-            });
+            activity.record(&blocked("docs/notes", "the disk is full"));
+            activity.record(&blocked("plan", "on Phone, access was denied"));
             activity.record(&Event::RetryScheduled {
                 address: "192.168.1.20:43174".into(),
                 reason: "the other device stopped responding".into(),
             });
+            activity.record(&Event::Skipped {
+                path: "a:b".into(),
+                count: 2,
+                reason: Reason::Name,
+            });
         }
-        let unresolved = pair(
-            "Could not sync notes",
-            "Edited on two devices. Rename one version to sync it.",
+        let unsupported = pair(
+            "Could not sync 2 files",
+            "a:b and 1 more · One of the devices does not allow the name, or another one differs only in upper and lower case. Rename it to sync it.",
         );
+        let full = pair("Could not sync notes", "In docs · The disk is full.");
+        let denied = pair("Could not sync plan", "On Phone, access was denied.");
         assert_eq!(
             shown(&activity),
             [
-                unresolved.clone(),
+                unsupported.clone(),
+                denied.clone(),
+                full.clone(),
                 pair(
                     "Skipped video.mp4 for now",
-                    "Still changing. Syncs once that stops."
+                    "Still changing or in use. Syncs once that stops."
                 ),
             ]
         );
@@ -331,16 +380,18 @@ mod tests {
             [
                 pair(
                     "Skipped some files for now",
-                    "a and others · Still changing. Syncs once that stops."
+                    "a and others · Still changing or in use. Syncs once that stops."
                 ),
-                unresolved,
+                unsupported,
+                denied,
+                full,
             ]
         );
         for round in 0..50 {
             activity.record(&Event::Received {
                 path: format!("file-{round}"),
             });
-            activity.record(&Event::RoundCompleted { conflicts: 0 });
+            activity.record(&Event::RoundCompleted { unresolved: 0 });
         }
         assert_eq!(activity.entries.len(), LIMIT);
         assert_eq!(activity.entries[0].name, "file-49");

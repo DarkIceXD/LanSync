@@ -19,7 +19,7 @@ pub fn device_name() -> String {
 }
 
 pub fn default_folder() -> PathBuf {
-    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("Sync")
+    env::home_dir().unwrap_or_default().join("Sync")
 }
 
 pub fn describe(folder: &Path) -> String {
@@ -53,6 +53,6 @@ pub async fn copy_code(code: String) -> Result<()> {
 /// Syncs until the app closes. Every committed file is durable, so that needs no cleanup.
 pub async fn start(session: Arc<Session>) -> Result<()> {
     session.begin()?;
-    thread::spawn(move || session.run(|_| ()));
+    thread::spawn(move || session.run(|_, _| ()));
     Ok(())
 }

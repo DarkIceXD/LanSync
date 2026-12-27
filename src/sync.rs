@@ -5,18 +5,24 @@ mod manifest;
 mod plan;
 
 use crate::{
-    control::{Control, Event},
-    files::{Scan, Tree},
+    control::{Control, Event, Reason, report},
+    files::{Room, Scan, Tree},
     group::{Group, Introduction, short_id},
-    model::{Clock, MAX_PATHS},
+    model::{Author, Clock, MAX_FILES, Manifest},
+    names,
     profile::{Config, Device},
     progress::Meter,
     store::Store,
     wire::{Channel, Peer, Side},
 };
 use anyhow::{Context, Result, ensure};
-use data_encoding::HEXLOWER;
-use std::{net::TcpStream, time::Instant};
+use conflict::Copies;
+use manifest::Remote;
+use plan::{Action, Plan, Way, decide};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 // Without a group, this tells the other device that it was removed.
 fn send_group(ch: &mut Channel, group: Option<&Group>) -> Result<()> {
@@ -39,7 +45,7 @@ fn receive_group(ch: &mut Channel) -> Result<Option<Group>> {
 // save it. Both sides then continue with the same round as any two members.
 fn pair(
     ch: &mut Channel,
-    slot: usize,
+    secret: [u8; 16],
     device: [u8; 32],
     config: &mut Config,
     store: &Store,
@@ -48,7 +54,12 @@ fn pair(
     let (identity, signing) = (config.identity(), config.signing_key());
     if let Some(group) = &mut config.group {
         let introduction: Introduction = ch.read_json()?;
-        let used = config.invitations[slot].device.replace(device);
+        let mut invitations = config.invitations.iter_mut();
+        let invitation = invitations.find(|i| i.secret == secret);
+        let used = invitation
+            .context("the pairing code is no longer valid")?
+            .device
+            .replace(device);
         if used.is_none() {
             let known = group.find(&device).is_some() || group.removed(&device);
             ensure!(!known, "device was already paired");
@@ -131,71 +142,148 @@ fn greet(
     Ok(())
 }
 
+fn swap<T: serde::Serialize, U: serde::de::DeserializeOwned>(
+    ch: &mut Channel,
+    side: Side,
+    ours: &T,
+) -> Result<U> {
+    // Taking turns works for values of any size, unlike both sending at once.
+    match side {
+        Side::Initiator => {
+            ch.write_json(ours)?;
+            ch.read_json()
+        }
+        Side::Responder => {
+            let theirs = ch.read_json()?;
+            ch.write_json(ours)?;
+            Ok(theirs)
+        }
+    }
+}
+
+// A process that ended between changing files and recording that left a plan.
+// Whatever is as planned came from the other device, and is no edit from here.
+fn complete(tree: &Tree, scan: &Scan, index: &mut Manifest, planned: Manifest) {
+    let mut search = tree.search();
+    for (path, entry) in planned {
+        let done = match entry.file {
+            Some(_) => scan.files.get(&path).copied() == entry.file,
+            None => scan.reason(&path).is_none() && search.deleted(&path).unwrap_or(false),
+        };
+        if done {
+            index.insert(path, entry);
+        }
+    }
+}
+
+// Files that are missing for another reason than a deletion keep their version.
+fn keep_unavailable(
+    tree: &Tree,
+    scan: &mut Scan,
+    index: &Manifest,
+    control: &Control,
+) -> Result<()> {
+    let mut search = tree.search();
+    for (path, entry) in index {
+        let Some(file) = entry.file.filter(|_| !scan.files.contains_key(path)) else {
+            continue;
+        };
+        if scan.reason(path).is_none() {
+            match search.deleted(path) {
+                Ok(true) => continue,
+                Ok(false) => (), // It changed during the scan.
+                Err(e) => scan.skip(path, Reason::of(&e)),
+            }
+            control.check()?;
+        }
+        scan.files.insert(path.clone(), file);
+    }
+    Ok(())
+}
+
+// The changes of this round that this device cannot take part in.
+fn refuse(tree: &Tree, scan: &Scan, index: &Manifest, remote: &Remote) -> BTreeMap<String, Reason> {
+    let mut refused = BTreeMap::new();
+    let mut room = Room::default();
+    let mut leaving = BTreeSet::new();
+    let mut arriving = Vec::new();
+    for (path, here, there) in remote.pairs(index) {
+        let receives = match decide(here, there) {
+            Action::Nothing | Action::Merge(_) => continue,
+            Action::Send => false,
+            Action::Receive => true,
+            Action::Resolve => there.file.is_some(),
+        };
+        let reason = scan.reason(path).cloned();
+        let obstacle = || tree.obstacle(path, there.file, &mut room);
+        if let Some(reason) = reason.or_else(|| receives.then(obstacle).flatten()) {
+            refused.insert(path.to_owned(), reason);
+        } else if receives && there.file.is_none() {
+            leaving.insert(path);
+        } else if receives && here.file.is_none() {
+            arriving.push(path);
+        }
+    }
+    let present = index.iter().filter(|(_, entry)| entry.file.is_some());
+    let present = present.map(|(path, _)| path.as_str());
+    let present = present.filter(|path| !leaving.contains(path));
+    for path in names::refused(tree.limits, present, arriving.into_iter()) {
+        refused.insert(path.to_owned(), Reason::Name);
+    }
+    refused
+}
+
 // Both peers finish preflight before sending bytes, issuing receipts or updating
 // history from the other peer.
-fn check_capacity(local: usize, remote: usize, limit: usize) -> Result<()> {
+fn check_capacity(local: usize, remote: usize) -> Result<()> {
     let count = local.max(remote);
     ensure!(
-        count <= limit,
-        "sync would require {count} history paths (limit {limit})"
+        count <= MAX_FILES,
+        "together, the devices have {count} files, but a sync folder can have {MAX_FILES}"
     );
     Ok(())
 }
 
-/// Runs a round. Returns the other device and the unresolved conflicts.
+/// Runs a round. Returns the other device and how many files need the user.
 pub fn sync(
-    socket: TcpStream,
+    mut ch: Channel,
+    peer: Peer,
     side: Side,
     store: &Store,
     tree: &Tree,
     control: &Control,
 ) -> Result<([u8; 32], usize)> {
     let mut config = store.config()?;
-    let (mut ch, peer) = Channel::open(socket, side, &config, control).context("connecting")?;
     let device = match peer {
         Peer::Unverified(device) => device,
-        Peer::Invited { slot, device } => {
-            pair(&mut ch, slot, device, &mut config, store, control)?;
+        Peer::Invited { secret, device } => {
+            config.check_invitation(&secret, &device)?;
+            pair(&mut ch, secret, device, &mut config, store, control)?;
             device
         }
     };
     greet(&mut ch, side, device, &mut config, store, control)?;
+    // Only a member may keep this device busy for longer.
+    ch.trust()?;
 
+    let name = config.group()?.name(&device);
     control.emit(Event::RoundStarted(Device {
         id: short_id(&device),
-        name: config.group()?.name(&device),
+        name: name.clone(),
     }));
     let identity = config.identity();
-    let id = HEXLOWER.encode(&config.author.unwrap_or(identity));
+    let author = Author::of(&config.author.unwrap_or(identity));
     let recovering = config.generation != tree.generation;
     let started = Instant::now();
-    let Scan {
-        files: mut found,
-        changing,
-        hashed_bytes: scanned_bytes,
-    } = tree.scan()?;
-    if let Some(path) = changing.first() {
-        control.emit(Event::Skipped {
-            path: path.clone(),
-            count: changing.len(),
-        });
-    }
+    let mut scan = tree.scan()?;
     let scanned = Instant::now();
-    let previous = store.recover_and_checkpoint()?;
-    for (path, entry) in &previous {
-        if let Some(hash) = &entry.hash
-            && !found.contains_key(path)
-            && !tree
-                .absent(path)
-                .with_context(|| format!("checking missing file {path:?}"))?
-        {
-            ensure!(changing.contains(path), "folder changed during scan");
-            // Neither deleted nor ready. Its last version stands until it is.
-            found.insert(path.clone(), hash.clone());
-        }
-    }
-    let (index, changed) = plan::observe(previous, found, recovering, &id)?;
-    if changed {
+    let (mut previous, planned) = store.take_index()?;
+    let interrupted = planned.is_some();
+    complete(tree, &scan, &mut previous, planned.unwrap_or_default());
+    keep_unavailable(tree, &mut scan, &previous, control)?;
+    let found = std::mem::take(&mut scan.files);
+    let (mut index, changed) = plan::observe(previous, found, recovering, author)?;
+    if changed || interrupted {
         store.checkpoint(&index)?;
     }
     if recovering {
@@ -203,16 +291,15 @@ pub fn sync(
         store.save_config(&config)?;
     }
     let prepared = Instant::now();
-    let (remote, sent) = match side {
-        Side::Initiator => {
-            let sent = manifest::send(&mut ch, &index)?;
-            (manifest::receive(&mut ch)?, sent)
-        }
-        Side::Responder => {
-            let remote = manifest::receive(&mut ch)?;
-            (remote, manifest::send(&mut ch, &index)?)
-        }
-    };
+    let (remote, sent) = manifest::exchange(&mut ch, side, &index)?;
+    // Neither device touches a file that the other one cannot sync now.
+    let mut refused = refuse(tree, &scan, &index, &remote);
+    let theirs: BTreeMap<String, Reason> = swap(&mut ch, side, &refused)?;
+    for (path, reason) in theirs {
+        refused
+            .entry(path)
+            .or_insert_with(|| execute::of_peer(&name, reason));
+    }
     let exchanged = Instant::now();
     let group = config.group()?;
     // A device that relays an edit is not the one that made it. Greeting left
@@ -225,29 +312,63 @@ pub fn sync(
             str::to_owned,
         )
     };
-    let copies = conflict::reserve(&index, &remote, origin, |path| {
-        let free = index.contains_key(path) || tree.vacant(path)?;
+    let copies: Copies = conflict::reserve(&index, &remote, &refused, origin, |path| {
+        let free = index.contains_key(path) || tree.vacant(path).unwrap_or(false);
         ch.write_json(&free)?;
         let peer_free = ch.read_json::<bool>()?;
         Ok(free && peer_free)
     })?;
-    let size = copies.additional + plan::projected_size(&index, &remote);
-    let outgoing: u64 = execute::outgoing(&index, &remote, &copies)
-        .map(|path| tree.size(path))
-        .sum();
-    ch.write_json(&(size, outgoing))?;
-    let (remote_size, incoming): (usize, u64) = ch.read_json()?;
-    check_capacity(size, remote_size, MAX_PATHS)?;
+    for path in &copies.nameless {
+        let reason = Reason::blocked("no safe name is left for the second version");
+        refused.insert(path.clone(), reason);
+    }
+    // Everything that keeps a file from syncing, whether another device needs it or not.
+    let mut skipped = scan.skipped;
+    skipped.extend(refused.clone());
+    report(control, &skipped);
+
+    let plan = Plan::new(&index, &remote, &refused, &copies);
+    let size = plan::projected_size(&index, &remote, copies.additional);
+    let mut batch = tree.batch();
+    let arrived: BTreeMap<String, u64> = plan
+        .transfers(Way::In)
+        .filter_map(|item| {
+            let arrived = batch.arrived(item.path, item.entry.file?);
+            (arrived > 0).then(|| (item.path.to_owned(), arrived))
+        })
+        .collect();
+    drop(batch);
+    let (remote_size, arrived_there): (usize, BTreeMap<String, u64>) =
+        swap(&mut ch, side, &(size, &arrived))?;
+    check_capacity(size, remote_size)?;
+    let total = |way, arrived: &BTreeMap<String, u64>| -> u64 {
+        let sizes = plan.transfers(way).map(|item| {
+            let arrived = arrived.get(item.path).copied().unwrap_or(0);
+            item.entry.size().saturating_sub(arrived)
+        });
+        sizes.fold(0, u64::saturating_add)
+    };
+    let total = total(Way::Out, &arrived_there).saturating_add(total(Way::In, &arrived));
 
     let ready = Instant::now();
-    let conflicts = execute::Executor {
+    let (updates, failed) = execute::Executor {
         ch: &mut ch,
+        side,
         tree,
         store,
         control,
-        meter: Meter::new(control, outgoing.saturating_add(incoming)),
+        meter: Meter::new(control, total),
+        peer: &name,
+        arrived: [arrived_there, arrived],
+        skipped: BTreeMap::new(),
     }
-    .execute(index, &remote, &copies)?;
+    .execute(plan)?;
+    report(control, &failed);
+    skipped.extend(failed);
+    let changed = !updates.is_empty();
+    index.extend(updates);
+    execute::choices(control, &index);
+    store.put_index(index, changed)?;
     ch.write_json(&"complete")?;
     ensure!(
         ch.read_json::<String>()? == "complete",
@@ -259,9 +380,10 @@ pub fn sync(
         "exchange_us": (exchanged - prepared).as_micros(),
         "preflight_us": (ready - exchanged).as_micros(),
         "execute_us": ready.elapsed().as_micros(),
-        "scanned_bytes": scanned_bytes,
+        "scanned_bytes": scan.hashed_bytes,
         "manifest_bytes": sent.bytes,
         "manifest_records": sent.records,
     })));
-    Ok((device, conflicts))
+    let blocked = |reason: &&Reason| matches!(reason, Reason::Blocked(_));
+    Ok((device, skipped.values().filter(blocked).count()))
 }

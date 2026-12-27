@@ -6,7 +6,11 @@ mod files;
 mod group;
 mod identity;
 mod model;
+mod names;
 mod network;
+#[cfg_attr(windows, path = "os/windows.rs")]
+#[cfg_attr(not(windows), path = "os/unix.rs")]
+mod os;
 mod profile;
 mod progress;
 mod store;
@@ -14,8 +18,9 @@ mod sync;
 mod wire;
 
 pub use choice::{Choice, Keep};
-pub use control::{Control, Event};
+pub use control::{Control, Event, Reason};
 pub use network::{Options, run};
-pub use profile::{DEFAULT_PORT, Device, Profile, default_state, host_name, parse_address};
+pub use os::{default_state, host_name};
+pub use profile::{DEFAULT_PORT, Device, Profile, parse_address};
 pub use progress::Progress;
 pub use store::Store;

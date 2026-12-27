@@ -1,26 +1,38 @@
-//! Accepts and places calls between devices. One thread runs one round at a time.
+//! Accepts and places calls between devices. One round runs at a time. A thread
+//! beside it answers callers meanwhile and lets other devices find this one.
 use crate::{
     control::{Control, Event},
-    discovery::{BEACON_TTL, Discovery},
+    discovery::{Announcer, BEACON_TTL, Contacts},
     files::Tree,
-    profile::DEFAULT_PORT,
+    os,
+    profile::{Config, DEFAULT_PORT},
     store::Store,
     sync::sync,
-    wire::Side,
+    wire::{Channel, Peer, Side},
 };
 use anyhow::{Context, Result, anyhow};
+use rand::Rng;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     collections::BTreeMap,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, Scope},
     time::{Duration, Instant},
 };
 
-const TICK: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 100_000_000,
-};
+/// How many callers can be about to prove who they are, in total and per address.
+const MAX_CALLERS: usize = 32;
+const MAX_CALLERS_PER_ADDRESS: usize = 4;
+/// How long a round takes at least before others that wait for it hear of it.
+const LONG: u64 = 10;
+/// How often to look for calls that are due.
+const TICK: Duration = Duration::from_secs(1);
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Options {
     /// The TCP port to listen on. By default 43174, or any free one.
@@ -72,85 +84,379 @@ fn connect(address: &SocketAddr) -> Result<TcpStream> {
     })
 }
 
-/// Syncs with the other devices until `control` stops it, or for one round
-/// with `once`. Returns the unresolved conflicts of that round.
-pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> {
-    // Rounds change the config, for example once another device removed this one.
-    let current = || {
-        let config = store.config()?;
-        config.ensure_member()?;
-        anyhow::Ok(config)
-    };
-    let mut config = current()?;
-    let tree = Tree::open(&config.root, config.folder_id, control)?;
-    let round = |socket, side| {
-        let (device, conflicts) = sync(socket, side, store, &tree, control)?;
-        control.emit(Event::RoundCompleted { conflicts });
-        anyhow::Ok((device, conflicts))
-    };
-    let call = |address: SocketAddr| round(connect(&address)?, Side::Initiator);
-    if let Some(address) = options.connect.filter(|_| options.once) {
-        return Ok(call(address.into())?.1);
+/// A device that proved to know a secret and waits for its round.
+struct Visitor {
+    socket: Arc<TcpStream>,
+    channel: Channel,
+    peer: Peer,
+}
+
+/// Who has this device's attention.
+enum Turn {
+    Free,
+    Waiting(Box<Visitor>),
+    Busy(Instant),
+}
+
+/// Where the thread that answers callers meets the one that syncs.
+struct Desk<'a> {
+    control: &'a Control,
+    turn: Mutex<Turn>,
+    config: Mutex<Arc<Config>>,
+    contacts: Mutex<Contacts>,
+    callers: Mutex<Vec<(IpAddr, Arc<TcpStream>)>>,
+    closed: AtomicBool,
+    /// Receives a packet when the thread has to look up.
+    alarm: UdpSocket,
+}
+
+/// Ends the thread at the desk along with the one that syncs, however that ends.
+struct Closing<'a>(&'a Desk<'a>);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl Desk<'_> {
+    fn config(&self) -> Arc<Config> {
+        self.config.lock().unwrap().clone()
     }
 
-    let listener = listen(options.port).context("opening the sync port")?;
-    let port = listener.local_addr()?.port();
-    control.emit(Event::Listening { port });
-    let id = config.identity();
-    let preferred = options.connect.or(config.address).map(SocketAddr::V4);
-    let reachable = preferred.is_some() || config.group.is_some();
-    let mut discovery = Discovery::open(reachable, control)?;
-    let started = Instant::now();
-    // When to call an address again, and whether it answered the last time.
-    let mut calls: BTreeMap<SocketAddr, (Instant, bool)> = BTreeMap::new();
-    let mut last_error = None;
-    while !control.stopped() {
-        discovery.poll(&config, port, control)?;
-        match listener.accept() {
-            Ok((socket, _)) => {
-                match round(socket, Side::Responder) {
-                    Ok((_, conflicts)) if options.once => return Ok(conflicts),
-                    Ok((device, _)) => discovery.called_by(&device, Instant::now()),
+    /// Takes the visitor that waits, if any. This device is busy from then on.
+    fn visitor(&self) -> Option<Box<Visitor>> {
+        let mut turn = self.turn.lock().unwrap();
+        match std::mem::replace(&mut *turn, Turn::Free) {
+            Turn::Waiting(visitor) => {
+                *turn = Turn::Busy(Instant::now());
+                Some(visitor)
+            }
+            other => {
+                *turn = other;
+                None
+            }
+        }
+    }
+
+    /// Makes this device busy, unless a visitor waits.
+    fn occupy(&self) -> bool {
+        let mut turn = self.turn.lock().unwrap();
+        let free = matches!(*turn, Turn::Free);
+        if free {
+            *turn = Turn::Busy(Instant::now());
+        }
+        free
+    }
+
+    fn free(&self) {
+        *self.turn.lock().unwrap() = Turn::Free;
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for (_, socket) in self.callers.lock().unwrap().iter() {
+            let _ = os::interrupt(socket);
+        }
+        if let Ok(address) = self.alarm.local_addr() {
+            let _ = self.alarm.send_to(&[0], address);
+        }
+    }
+
+    /// Answers calls and announces this device until the desk closes.
+    fn attend<'scope>(
+        &'scope self,
+        scope: &'scope Scope<'scope, '_>,
+        listener: &TcpListener,
+        mut announcer: Announcer,
+    ) {
+        while !self.closed.load(Ordering::SeqCst) {
+            let due = announcer.announce(&self.config(), self.control);
+            if announcer.listen(&self.config(), &self.contacts, self.control) {
+                self.control.ring();
+            }
+            loop {
+                match listener.accept() {
+                    Ok((socket, from)) => self.welcome(scope, socket, from),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    // The caller is gone already, or the system is short of
+                    // something. Neither is a reason to stop.
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
+                }
+            }
+            let left = due.saturating_duration_since(Instant::now());
+            let left = Timespec {
+                tv_sec: left.as_secs() as _,
+                tv_nsec: left.subsec_nanos() as _,
+            };
+            let mut sources = vec![
+                PollFd::new(listener, PollFlags::IN),
+                PollFd::new(&self.alarm, PollFlags::IN),
+            ];
+            sources.extend(announcer.receiver().map(|r| PollFd::new(r, PollFlags::IN)));
+            if poll(&mut sources, Some(&left)).is_err() {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    // Whoever calls has to prove its identity first. That happens on a thread of
+    // its own, so that a stranger cannot keep this device from syncing.
+    fn welcome<'scope>(
+        &'scope self,
+        scope: &'scope Scope<'scope, '_>,
+        socket: TcpStream,
+        from: SocketAddr,
+    ) {
+        let socket = Arc::new(socket);
+        let mut callers = self.callers.lock().unwrap();
+        let same = callers.iter().filter(|(ip, _)| *ip == from.ip()).count();
+        if self.closed.load(Ordering::SeqCst)
+            || callers.len() >= MAX_CALLERS
+            || same >= MAX_CALLERS_PER_ADDRESS
+        {
+            return;
+        }
+        callers.push((from.ip(), socket.clone()));
+        drop(callers);
+        scope.spawn(move || {
+            let result = self.receive(&socket);
+            let mut callers = self.callers.lock().unwrap();
+            callers.retain(|(_, caller)| !Arc::ptr_eq(caller, &socket));
+            drop(callers);
+            if let Err(e) = result
+                && !self.closed.load(Ordering::SeqCst)
+            {
+                self.control.emit(Event::CallRefused {
+                    address: from.ip().to_string(),
+                    reason: format!("{e:#}"),
+                });
+            }
+        });
+    }
+
+    fn receive(&self, socket: &Arc<TcpStream>) -> Result<()> {
+        let (mut channel, peer) = Channel::open(socket.clone(), Side::Responder, &self.config())?;
+        let mut turn = self.turn.lock().unwrap();
+        let busy = match &*turn {
+            Turn::Busy(since) => since.elapsed().as_secs(),
+            Turn::Waiting(_) => 0,
+            Turn::Free => {
+                *turn = Turn::Waiting(Box::new(Visitor {
+                    socket: socket.clone(),
+                    channel,
+                    peer,
+                }));
+                drop(turn);
+                self.control.ring();
+                return Ok(());
+            }
+        };
+        drop(turn);
+        channel.write_json(&Some(busy))
+    }
+}
+
+/// Syncs with the other devices until `control` stops it, or for one round
+/// with `once`. Returns how many files of that round need the user.
+pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> {
+    let config = store.config()?;
+    config.ensure_member()?;
+    let tree = Tree::open(&config.root, config.folder_id, control)?;
+    tree.recall(store.observed());
+    let result = Run {
+        store,
+        tree: &tree,
+        control,
+        saved: Instant::now(),
+    }
+    .start(options, config);
+    if let Some(observed) = tree.learned() {
+        store.save_observed(&observed)?;
+    }
+    result
+}
+
+struct Run<'a> {
+    store: &'a Store,
+    tree: &'a Tree<'a>,
+    control: &'a Control,
+    /// When the digests of the files were last saved.
+    saved: Instant,
+}
+
+enum Called {
+    Synced(usize),
+    /// The device syncs with another one, for this many seconds already.
+    Busy(u64),
+}
+
+impl Run<'_> {
+    fn round(&mut self, channel: Channel, peer: Peer, side: Side) -> Result<([u8; 32], usize)> {
+        let (device, unresolved) = sync(channel, peer, side, self.store, self.tree, self.control)?;
+        if self.saved.elapsed() >= SAVE_INTERVAL
+            && let Some(observed) = self.tree.learned()
+        {
+            self.store.save_observed(&observed)?;
+            self.saved = Instant::now();
+        }
+        self.control.emit(Event::RoundCompleted { unresolved });
+        Ok((device, unresolved))
+    }
+
+    fn call(&mut self, address: SocketAddr, config: &Config) -> Result<Called> {
+        let socket = Arc::new(connect(&address)?);
+        self.control.attach(&socket)?;
+        let (mut channel, peer) =
+            Channel::open(socket, Side::Initiator, config).context("connecting")?;
+        let busy: Option<u64> = channel.read_json().context("connecting")?;
+        if let Some(seconds) = busy {
+            return Ok(Called::Busy(seconds));
+        }
+        channel.restart_patience();
+        let (_, unresolved) = self.round(channel, peer, Side::Initiator)?;
+        Ok(Called::Synced(unresolved))
+    }
+
+    fn receive(&mut self, visitor: Visitor) -> Result<([u8; 32], usize)> {
+        let Visitor {
+            socket,
+            mut channel,
+            peer,
+        } = visitor;
+        self.control.attach(&socket)?;
+        channel.restart_patience();
+        channel.write_json(&None::<u64>)?;
+        self.round(channel, peer, Side::Responder)
+    }
+
+    fn start(mut self, options: Options, config: Config) -> Result<usize> {
+        const ONCE: Duration = Duration::from_secs(10);
+        let started = Instant::now();
+        if let Some(address) = options.connect.filter(|_| options.once) {
+            loop {
+                match self.call(address.into(), &config)? {
+                    Called::Synced(unresolved) => return Ok(unresolved),
+                    Called::Busy(_) if started.elapsed() < ONCE => {
+                        self.control.wait(Duration::from_millis(500));
+                    }
+                    Called::Busy(_) => anyhow::bail!(BUSY),
+                }
+            }
+        }
+        let listener = listen(options.port).context("opening the sync port")?;
+        let port = listener.local_addr()?.port();
+        self.control.emit(Event::Listening { port });
+        let reachable = options.connect.or(config.address).is_some() || config.group.is_some();
+        let announcer = Announcer::open(port, reachable, self.control)?;
+        let desk = Desk {
+            control: self.control,
+            turn: Mutex::new(Turn::Free),
+            contacts: Mutex::new(Contacts::new(config.identity())),
+            config: Mutex::new(config.into()),
+            callers: Mutex::default(),
+            closed: AtomicBool::new(false),
+            alarm: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+        };
+        desk.alarm.set_nonblocking(true)?;
+        thread::scope(|scope| {
+            scope.spawn(|| desk.attend(scope, &listener, announcer));
+            let _closing = Closing(&desk);
+            self.serve(&desk, &options, started, ONCE)
+        })
+    }
+
+    // Rounds change the config, for example once another device removed this one.
+    fn refresh(&self, desk: &Desk) -> Result<()> {
+        let config = self.store.config()?;
+        config.ensure_member()?;
+        *desk.config.lock().unwrap() = config.into();
+        desk.free();
+        Ok(())
+    }
+
+    fn serve(
+        &mut self,
+        desk: &Desk,
+        options: &Options,
+        started: Instant,
+        patience: Duration,
+    ) -> Result<usize> {
+        let control = self.control;
+        let preferred = options.connect.or(desk.config().address);
+        let preferred = preferred.map(SocketAddr::V4);
+        // When to call an address again, and whether it answered the last time.
+        let mut calls: BTreeMap<SocketAddr, (Instant, bool)> = BTreeMap::new();
+        let mut last_error = None;
+        while !control.stopped() {
+            if let Some(visitor) = desk.visitor() {
+                match self.receive(*visitor) {
+                    Ok((_, unresolved)) if options.once => return Ok(unresolved),
+                    Ok((device, _)) => {
+                        let mut contacts = desk.contacts.lock().unwrap();
+                        contacts.called_by(&device, Instant::now());
+                    }
                     Err(e) => control.emit(Event::SessionEnded {
                         reason: format!("{e:#}"),
                     }),
                 }
-                config = current()?;
+                self.refresh(desk)?;
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-            Err(e) => return Err(e.into()),
-        }
-        let now = Instant::now();
-        calls.retain(|_, (again, _)| *again > now);
-        let answers =
-            |address: &SocketAddr| calls.get(address).is_none_or(|(_, answered)| *answered);
-        let next = preferred
-            .into_iter()
-            .chain(discovery.elect(id, answers, now))
-            .find(|address| !calls.contains_key(address));
-        if let Some(address) = next {
-            let (pause, answered) = match call(address) {
-                Ok((_, conflicts)) if options.once => return Ok(conflicts),
-                Ok(_) => (options.interval, true),
-                Err(e) => {
-                    control.emit(Event::RetryScheduled {
-                        address: address.to_string(),
-                        reason: format!("{e:#}"),
-                    });
-                    last_error = Some(e);
-                    (BEACON_TTL, false)
+            let now = Instant::now();
+            calls.retain(|_, (again, _)| *again > now);
+            let answers =
+                |address: &SocketAddr| calls.get(address).is_none_or(|(_, answered)| *answered);
+            let elected = desk.contacts.lock().unwrap().elect(answers, now);
+            let next = preferred
+                .into_iter()
+                .chain(elected)
+                .find(|address| !calls.contains_key(address));
+            if let Some(address) = next {
+                if !desk.occupy() {
+                    continue; // Whoever calls this device comes first.
                 }
-            };
-            calls.insert(address, (Instant::now() + pause, answered));
-            config = current()?;
+                let (pause, answered) = match self.call(address, &desk.config()) {
+                    Ok(Called::Synced(unresolved)) if options.once => return Ok(unresolved),
+                    Ok(Called::Synced(_)) => (options.interval, true),
+                    Ok(Called::Busy(seconds)) => {
+                        if seconds >= LONG {
+                            control.emit(Event::RetryScheduled {
+                                address: address.to_string(),
+                                reason: BUSY.into(),
+                            });
+                        }
+                        // Two devices that call each other must not do so in step.
+                        let pause = rand::thread_rng().gen_range(1000..3000);
+                        (Duration::from_millis(pause), true)
+                    }
+                    Err(e) => {
+                        control.emit(Event::RetryScheduled {
+                            address: address.to_string(),
+                            reason: format!("{e:#}"),
+                        });
+                        last_error = Some(e);
+                        (BEACON_TTL, false)
+                    }
+                };
+                calls.insert(address, (Instant::now() + pause, answered));
+                self.refresh(desk)?;
+                continue;
+            }
+            if options.once && started.elapsed() >= patience {
+                return Err(last_error.unwrap_or_else(|| {
+                    anyhow!("no paired device discovered; check Wi-Fi or use --connect")
+                }));
+            }
+            // A caller, news of another device or a stop end this early.
+            let next = calls.values().map(|(again, _)| *again).min();
+            let left = next.map(|next| next.saturating_duration_since(Instant::now()));
+            control.wait(left.map_or(TICK, |left| left.min(TICK)));
         }
-        if options.once && started.elapsed() >= Duration::from_secs(10) {
-            return Err(last_error.unwrap_or_else(|| {
-                anyhow!("no paired device discovered; check Wi-Fi or use --connect")
-            }));
-        }
-        // Wake for a call, a beacon that is due or a stop.
-        let _ = poll(&mut [PollFd::new(&listener, PollFlags::IN)], Some(&TICK));
+        Ok(0)
     }
-    Ok(0)
 }
+
+const BUSY: &str = "the other device is syncing with another one";

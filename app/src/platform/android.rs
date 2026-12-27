@@ -211,7 +211,7 @@ extern "system" fn Java_net_lansync_app_SyncService_sync(env: JNIEnv, service: J
     let Ok(service) = env.new_global_ref(service) else {
         return;
     };
-    session.run(move |status| {
+    session.run(move |status, busy| {
         let _ = nsh::with_env(|env| {
             let (text, percent) = match status {
                 Status::Syncing(progress) => (progress.to_string(), progress.percent() as i32),
@@ -221,8 +221,12 @@ extern "system" fn Java_net_lansync_app_SyncService_sync(env: JNIEnv, service: J
             env.call_method(
                 &service,
                 "show",
-                "(Ljava/lang/String;I)V",
-                &[JValue::Object(&text), JValue::Int(percent)],
+                "(Ljava/lang/String;IZ)V",
+                &[
+                    JValue::Object(&text),
+                    JValue::Int(percent),
+                    JValue::Bool(busy.into()),
+                ],
             )?;
             Ok(())
         });

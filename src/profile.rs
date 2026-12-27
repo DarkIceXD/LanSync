@@ -5,7 +5,8 @@ use crate::{
     files::Tree,
     group::{Group, Introduction, clean_name, short_id},
     identity,
-    model::Manifest,
+    model::{Manifest, now},
+    os,
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -13,18 +14,38 @@ use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    fs,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
 };
 
 pub const DEFAULT_PORT: u16 = 43174;
 
+/// How long a pairing code can be used, in seconds.
+const VALIDITY: u64 = 24 * 60 * 60;
+
 /// A pairing code, and the identity of the device that used it.
 #[derive(Serialize, Deserialize)]
 pub struct Invitation {
     pub secret: [u8; 16],
     pub device: Option<[u8; 32]>,
+    /// When the code runs out, in seconds since 1970, if this device knows.
+    pub expires: Option<u64>,
+}
+
+impl Invitation {
+    fn new() -> Self {
+        Self {
+            secret: rand::random(),
+            device: None,
+            expires: Some(now() + VALIDITY),
+        }
+    }
+
+    /// Whether a device can still pair with it, or repeat that.
+    pub fn valid(&self) -> bool {
+        self.device.is_some() || self.expires.is_none_or(|expires| now() < expires)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,10 +94,22 @@ impl Config {
     }
 
     // The code that no device used yet, unless this device is the one to use it.
-    fn unused(&self) -> Option<String> {
+    fn unused(&self) -> Option<&Invitation> {
         self.group.as_ref()?;
-        let unused = self.invitations.iter().find(|i| i.device.is_none())?;
-        Some(display_code(&unused.secret))
+        let mut invitations = self.invitations.iter();
+        invitations.find(|i| i.device.is_none() && i.valid())
+    }
+
+    /// Fails unless a device may pair with this secret. Once one used it, it
+    /// belongs to that identity only.
+    pub fn check_invitation(&self, secret: &[u8; 16], device: &[u8; 32]) -> Result<()> {
+        let invitation = self.invitations.iter().find(|i| i.secret == *secret);
+        let invitation = invitation.context("the pairing code is no longer valid")?;
+        ensure!(
+            invitation.device.is_none_or(|used| used == *device),
+            "peer identity differs from paired device"
+        );
+        Ok(())
     }
 }
 
@@ -96,6 +129,10 @@ pub struct Profile {
     pub others: Vec<Device>,
     /// The unused code this device handed out.
     pub invitation: Option<String>,
+    /// When that code runs out, in seconds since 1970.
+    pub expires: Option<u64>,
+    /// Whether this device can let others join, which it cannot before it joined itself.
+    pub joined: bool,
     pub address: Option<SocketAddrV4>,
 }
 
@@ -118,7 +155,9 @@ impl Profile {
                     name: member.name.clone(),
                 })
                 .collect(),
-            invitation: config.unused(),
+            invitation: config.unused().map(|unused| display_code(&unused.secret)),
+            expires: config.unused().and_then(|unused| unused.expires),
+            joined: config.group.is_some(),
             this: Device {
                 id: short_id(&identity),
                 name: config.name,
@@ -162,24 +201,12 @@ pub fn parse_address(text: &str) -> Result<SocketAddrV4> {
         .context("enter an IPv4 address such as 192.168.1.20")
 }
 
-pub fn default_state() -> Result<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_STATE_HOME") {
-        return Ok(PathBuf::from(dir).join("lansync"));
-    }
-    let home = env::var_os("HOME").context("set HOME or supply --state")?;
-    Ok(PathBuf::from(home).join(".local/state/lansync"))
-}
-
-pub fn host_name() -> String {
-    let system = rustix::system::uname();
-    system.nodename().to_string_lossy().into_owned()
-}
-
 impl Store {
     /// Configures the first device of a group and returns its pairing code.
     pub fn invite(&self, folder: &Path, name: &str) -> Result<String> {
-        let secret = rand::random();
-        let mut config = self.configure(folder, name, secret)?;
+        let invitation = Invitation::new();
+        let code = display_code(&invitation.secret);
+        let mut config = self.configure(folder, name, invitation)?;
         let signing = config.signing_key();
         let introduction = Introduction {
             name: config.name.clone(),
@@ -187,28 +214,40 @@ impl Store {
         };
         config.group = Some(Group::found(config.identity(), introduction, &signing));
         self.save_config(&config)?;
-        Ok(display_code(&secret))
+        Ok(code)
     }
 
     pub fn join(&self, folder: &Path, name: &str, code: &str) -> Result<()> {
-        self.save_config(&self.configure(folder, name, parse_code(code)?)?)
+        let invitation = Invitation {
+            secret: parse_code(code)?,
+            device: None,
+            expires: None,
+        };
+        self.save_config(&self.configure(folder, name, invitation)?)
     }
 
-    /// Returns the unused pairing code, or a new one once it was used.
+    /// Returns the unused pairing code, or a new one once it was used or ran out.
     pub fn add_device(&self) -> Result<String> {
         let mut config = self.config()?;
         config.ensure_member()?;
         config.group()?.ensure_room()?;
-        if let Some(code) = config.unused() {
-            return Ok(code);
+        if let Some(unused) = config.unused() {
+            return Ok(display_code(&unused.secret));
         }
-        let secret = rand::random();
-        config.invitations.push(Invitation {
-            secret,
-            device: None,
-        });
+        let invitation = Invitation::new();
+        let code = display_code(&invitation.secret);
+        config.invitations.retain(Invitation::valid);
+        config.invitations.push(invitation);
         self.save_config(&config)?;
-        Ok(display_code(&secret))
+        Ok(code)
+    }
+
+    /// Makes the unused pairing code useless.
+    pub fn cancel_invitation(&self) -> Result<()> {
+        let mut config = self.config()?;
+        ensure!(config.unused().is_some(), "there is no unused pairing code");
+        config.invitations.retain(|i| i.device.is_some());
+        self.save_config(&config)
     }
 
     /// Removes the device with this ID, or a unique start of it, from the
@@ -271,7 +310,7 @@ impl Store {
 
     fn create_root(&self, root: &Path) -> Result<PathBuf> {
         fs::create_dir_all(root)?;
-        let root = root.canonicalize()?;
+        let root = os::canonical(root)?;
         ensure!(
             !self.dir.starts_with(&root) && !root.starts_with(&self.dir),
             "choose separate, non-overlapping state and sync directories"
@@ -280,7 +319,7 @@ impl Store {
     }
 
     // Prepares everything but the config, which marks the device as configured.
-    fn configure(&self, root: &Path, name: &str, secret: [u8; 16]) -> Result<Config> {
+    fn configure(&self, root: &Path, name: &str, invitation: Invitation) -> Result<Config> {
         ensure!(
             !self.dir.join("config.json").try_exists()?,
             "this state directory is already configured"
@@ -295,10 +334,7 @@ impl Store {
             root,
             name: clean_name(name),
             group: None,
-            invitations: vec![Invitation {
-                secret,
-                device: None,
-            }],
+            invitations: vec![invitation],
             generation: None,
             address: None,
         })
@@ -308,6 +344,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_codes_run_out_and_can_be_cancelled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let store = Store::open(&state)?;
+        let first = store.invite(&dir.path().join("sync"), "first")?;
+        let shown = || Profile::read(&state).map(|profile| profile.unwrap().invitation);
+        assert_eq!(shown()?.as_ref(), Some(&first));
+        let mut config = store.config()?;
+        config.invitations[0].expires = Some(now());
+        store.save_config(&config)?;
+        assert_eq!(shown()?, None);
+        let second = store.add_device()?;
+        assert_ne!(first, second);
+        assert_eq!(store.config()?.invitations.len(), 1);
+        assert_eq!(store.add_device()?, second);
+        store.cancel_invitation()?;
+        assert_eq!(shown()?, None);
+        assert!(store.cancel_invitation().is_err());
+        // Whoever used a code in time can still repeat a pairing that failed.
+        config.invitations[0].device = Some([1; 32]);
+        store.save_config(&config)?;
+        let used = &store.config()?.invitations[0];
+        assert!(used.valid() && store.cancel_invitation().is_err());
+        config.check_invitation(&used.secret, &[1; 32])?;
+        assert!(config.check_invitation(&used.secret, &[2; 32]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn addresses_default_to_the_sync_port() {

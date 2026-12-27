@@ -87,7 +87,11 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     let invitation = || session.profile().unwrap().unwrap().invitation.unwrap();
     let open = || {
         let mut config = EngineConfig::new(root());
-        config.environment.os = Os::Linux;
+        config.environment.os = if cfg!(windows) {
+            Os::Windows
+        } else {
+            Os::Linux
+        };
         config.environment.idiom = Idiom::Desktop;
         config.viewport = Size::new(px(680.0), px(1100.0));
         Headless::start(config).unwrap()
@@ -100,8 +104,19 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     app.wait_for(folder.to_str().unwrap()).unwrap();
     app.press("Create invitation").unwrap();
     app.wait_for("Copy code").unwrap();
+    // A code that nobody is to use any more goes away, and another one takes its place.
+    let cancelled = invitation();
+    assert!(app.screen().shows(&cancelled));
+    app.press("Cancel code").unwrap();
+    app.wait_for_gone("Copy code", Duration::from_secs(3))
+        .unwrap();
+    app.press("Add device").unwrap();
+    app.wait_for("Copy code").unwrap();
     let code = invitation();
+    assert_ne!(code, cancelled);
     assert!(app.screen().shows(&code));
+    let shown = app.screen().texts().join("\n");
+    assert!(shown.contains("It works for one device, until "), "{shown}");
     app.press("Copy code").unwrap();
     app.wait_for("Code copied").unwrap();
     assert_eq!(app.screen().clipboard(), Some(code.as_str()));
@@ -232,6 +247,11 @@ fn desktop_pairing_sync_and_window_lifecycle() {
         ("127.0.0.1", Some("127.0.0.1:43174")),
         ("127.0.0.1:1", Some("127.0.0.1:1")),
     ] {
+        // Sync can pause before the app is done with starting it.
+        app.wait_until("ready", Duration::from_secs(3), |screen| {
+            screen.enabled("Connection") == Ok(true)
+        })
+        .unwrap();
         app.press("Connection").unwrap();
         app.clear("id:entry").unwrap();
         app.type_text("id:entry", typed).unwrap();
@@ -316,13 +336,13 @@ fn a_run_can_stop_at_any_time_and_start_again() {
     session.begin().unwrap();
     assert!(session.begin().is_err());
     session.stop();
-    session.run(|_| panic!("ran"));
+    session.run(|_, _| panic!("ran"));
     assert_eq!(session.live().status, Status::Paused);
     for _ in 0..3 {
         session.begin().unwrap();
         let worker = {
             let session = session.clone();
-            thread::spawn(move || session.run(|_| ()))
+            thread::spawn(move || session.run(|_, _| ()))
         };
         wait_until(&session, |status| status == Status::Waiting);
         // Someone who connects and stays silent must not delay the stop.
@@ -339,7 +359,7 @@ fn a_run_can_stop_at_any_time_and_start_again() {
     session.begin().unwrap();
     let worker = {
         let session = session.clone();
-        thread::spawn(move || session.run(|_| ()))
+        thread::spawn(move || session.run(|_, _| ()))
     };
     wait_until(&session, |status| status == Status::Waiting);
     session

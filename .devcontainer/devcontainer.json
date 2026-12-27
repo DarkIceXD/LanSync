@@ -1,5 +1,5 @@
 {
-  "name": "LANSync Linux and Android",
+  "name": "LANSync",
   "build": {
     "dockerfile": "Dockerfile",
     "options": ["--platform=linux/amd64"]
