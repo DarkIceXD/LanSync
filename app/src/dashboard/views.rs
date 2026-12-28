@@ -541,21 +541,29 @@ fn editor(s: Dashboard, join: bool) -> impl IntoElement {
         )
 }
 
-fn chooser(s: Dashboard, choice: Choice) -> impl IntoElement {
-    let (this, others) = s.devices();
-    let from = |device: &str| match &this {
-        Some(this) if this.name == device => "From this device".to_owned(),
+// Says where the second version of a file comes from, and the one that kept the name.
+fn origins(choice: &Choice, this: Option<&Device>, others: &[Device]) -> [String; 2] {
+    // The user deletes a version by this, so it must not mix up devices of the same name.
+    let shared = |name: &str| others.iter().any(|other| other.name == name);
+    let from = |device: &str| match this {
+        Some(this) if this.name == device && !shared(device) => "From this device".to_owned(),
         _ => format!("From {device}"),
     };
     // With two devices, the version that kept the name comes from the other one.
     let mut rest = this
-        .iter()
-        .chain(&others)
+        .into_iter()
+        .chain(others)
         .filter(|d| d.name != choice.device);
     let other = match (rest.next(), rest.next(), others.len()) {
         (Some(device), None, 1) => from(&device.name),
         _ => "The other version".to_owned(),
     };
+    [from(&choice.device), other]
+}
+
+fn chooser(s: Dashboard, choice: Choice) -> impl IntoElement {
+    let (this, others) = s.devices();
+    let [second, first] = origins(&choice, this.as_ref(), &others);
     let version = |label: String, path: &str, keep: Keep| {
         let (path, choice) = (path.to_owned(), choice.clone());
         let open = ui::button(
@@ -594,8 +602,8 @@ fn chooser(s: Dashboard, choice: Choice) -> impl IntoElement {
             "{} was edited on two devices before they could sync. The version you don’t keep is deleted on all your devices.",
             activity::file_name(&choice.path),
         )))
-        .child(version(from(&choice.device), &choice.copy, Keep::Copy))
-        .child(version(other, &choice.path, Keep::Original))
+        .child(version(second, &choice.copy, Keep::Copy))
+        .child(version(first, &choice.path, Keep::Original))
         .child(
             ui::actions()
                 .child(ui::button(
@@ -606,4 +614,30 @@ fn chooser(s: Dashboard, choice: Choice) -> impl IntoElement {
                 ))
                 .child(close(s, "Cancel")),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_only_from_this_device_if_no_other_has_its_name() {
+        let device = |name: &str| Device {
+            id: name.into(),
+            name: name.into(),
+        };
+        let shown = |copy, others: &[&str]| {
+            let choice = Choice::parse(&format!("a (conflict from {copy}, ab12)")).unwrap();
+            let others: Vec<_> = others.iter().map(|name| device(name)).collect();
+            origins(&choice, Some(&device("PC")), &others)
+        };
+        assert_eq!(shown("PC", &["Phone"]), ["From this device", "From Phone"]);
+        assert_eq!(
+            shown("Phone", &["Phone"]),
+            ["From Phone", "From this device"]
+        );
+        assert_eq!(shown("PC", &["PC"]), ["From PC", "The other version"]);
+        let several = ["From this device", "The other version"];
+        assert_eq!(shown("PC", &["Phone", "Tablet"]), several);
+    }
 }

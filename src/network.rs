@@ -7,7 +7,7 @@ use crate::{
     os,
     profile::{Config, DEFAULT_PORT},
     store::Store,
-    sync::sync,
+    sync::{Outcome, sync},
     wire::{Channel, Peer, Side},
 };
 use anyhow::{Context, Result, anyhow};
@@ -33,13 +33,16 @@ const LONG: u64 = 10;
 /// How often to look for calls that are due.
 const TICK: Duration = Duration::from_secs(1);
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest pause after a round that found nothing to do.
+const MAX_REST: Duration = Duration::from_secs(30);
 
 pub struct Options {
     /// The TCP port to listen on. By default 43174, or any free one.
     pub port: Option<u16>,
     /// A device to call besides the ones discovered.
     pub connect: Option<SocketAddrV4>,
-    /// The pause between the rounds this device starts with another one.
+    /// The pause between the rounds this device starts with another one. It
+    /// gets longer while nothing changes in a folder that takes long to look at.
     pub interval: Duration,
     /// End after one round. With `connect`, call only that address.
     pub once: bool,
@@ -271,7 +274,7 @@ pub fn run(store: &Store, options: Options, control: &Control) -> Result<usize> 
         store,
         tree: &tree,
         control,
-        saved: Instant::now(),
+        saved: None,
     }
     .start(options, config);
     if let Some(observed) = tree.learned() {
@@ -284,27 +287,36 @@ struct Run<'a> {
     store: &'a Store,
     tree: &'a Tree<'a>,
     control: &'a Control,
-    /// When the digests of the files were last saved.
-    saved: Instant,
+    /// When the digests of the files were last saved. The first round can have
+    /// read all of them, and this process may not live long.
+    saved: Option<Instant>,
+}
+
+/// How long to leave a device alone after a round. Looking for changes must
+/// not keep both devices busy.
+fn rest(round: &Outcome) -> Duration {
+    let idle = round.idle.unwrap_or_default();
+    (10 * idle).min(MAX_REST)
 }
 
 enum Called {
-    Synced(usize),
+    Synced(Outcome),
     /// The device syncs with another one, for this many seconds already.
     Busy(u64),
 }
 
 impl Run<'_> {
-    fn round(&mut self, channel: Channel, peer: Peer, side: Side) -> Result<([u8; 32], usize)> {
-        let (device, unresolved) = sync(channel, peer, side, self.store, self.tree, self.control)?;
-        if self.saved.elapsed() >= SAVE_INTERVAL
+    fn round(&mut self, channel: Channel, peer: Peer, side: Side) -> Result<Outcome> {
+        let round = sync(channel, peer, side, self.store, self.tree, self.control)?;
+        if self.saved.is_none_or(|at| at.elapsed() >= SAVE_INTERVAL)
             && let Some(observed) = self.tree.learned()
         {
             self.store.save_observed(&observed)?;
-            self.saved = Instant::now();
+            self.saved = Some(Instant::now());
         }
+        let unresolved = round.unresolved;
         self.control.emit(Event::RoundCompleted { unresolved });
-        Ok((device, unresolved))
+        Ok(round)
     }
 
     fn call(&mut self, address: SocketAddr, config: &Config) -> Result<Called> {
@@ -317,11 +329,11 @@ impl Run<'_> {
             return Ok(Called::Busy(seconds));
         }
         channel.restart_patience();
-        let (_, unresolved) = self.round(channel, peer, Side::Initiator)?;
-        Ok(Called::Synced(unresolved))
+        let round = self.round(channel, peer, Side::Initiator)?;
+        Ok(Called::Synced(round))
     }
 
-    fn receive(&mut self, visitor: Visitor) -> Result<([u8; 32], usize)> {
+    fn receive(&mut self, visitor: Visitor) -> Result<Outcome> {
         let Visitor {
             socket,
             mut channel,
@@ -339,7 +351,7 @@ impl Run<'_> {
         if let Some(address) = options.connect.filter(|_| options.once) {
             loop {
                 match self.call(address.into(), &config)? {
-                    Called::Synced(unresolved) => return Ok(unresolved),
+                    Called::Synced(round) => return Ok(round.unresolved),
                     Called::Busy(_) if started.elapsed() < ONCE => {
                         self.control.wait(Duration::from_millis(500));
                     }
@@ -394,10 +406,10 @@ impl Run<'_> {
         while !control.stopped() {
             if let Some(visitor) = desk.visitor() {
                 match self.receive(*visitor) {
-                    Ok((_, unresolved)) if options.once => return Ok(unresolved),
-                    Ok((device, _)) => {
+                    Ok(round) if options.once => return Ok(round.unresolved),
+                    Ok(round) => {
                         let mut contacts = desk.contacts.lock().unwrap();
-                        contacts.called_by(&device, Instant::now());
+                        contacts.called_by(&round.device, Instant::now() + rest(&round));
                     }
                     Err(e) => control.emit(Event::SessionEnded {
                         reason: format!("{e:#}"),
@@ -419,8 +431,8 @@ impl Run<'_> {
                     continue; // Whoever calls this device comes first.
                 }
                 let (pause, answered) = match self.call(address, &desk.config()) {
-                    Ok(Called::Synced(unresolved)) if options.once => return Ok(unresolved),
-                    Ok(Called::Synced(_)) => (options.interval, true),
+                    Ok(Called::Synced(round)) if options.once => return Ok(round.unresolved),
+                    Ok(Called::Synced(round)) => (options.interval.max(rest(&round)), true),
                     Ok(Called::Busy(seconds)) => {
                         if seconds >= LONG {
                             control.emit(Event::RetryScheduled {
@@ -460,3 +472,22 @@ impl Run<'_> {
 }
 
 const BUSY: &str = "the other device is syncing with another one";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rounds_that_find_nothing_make_the_pause_longer() {
+        let pause = |idle: Option<u64>| {
+            rest(&Outcome {
+                device: [0; 32],
+                unresolved: 0,
+                idle: idle.map(Duration::from_millis),
+            })
+        };
+        assert_eq!(pause(None), Duration::ZERO);
+        assert_eq!(pause(Some(1500)), Duration::from_secs(15));
+        assert_eq!(pause(Some(60_000)), MAX_REST);
+    }
+}

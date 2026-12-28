@@ -184,7 +184,8 @@ pub fn sentence(message: impl Display) -> String {
 
 const STALLED: Duration = Duration::from_secs(3);
 /// How long a round proves that a device is reachable, even if its announcements do not arrive.
-const RECENT: Duration = Duration::from_secs(30);
+/// Rounds can be 30 seconds apart.
+const RECENT: Duration = Duration::from_secs(45);
 /// Devices announce themselves more often than this.
 const SEARCH: Duration = Duration::from_secs(8);
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -259,6 +260,18 @@ impl Session {
 
     pub fn profile(&self) -> Result<Option<Profile>> {
         Profile::read(&self.state)
+    }
+
+    /// Ends the run, if any, as the app quits. It then saves what it learned
+    /// about the files, unless a device that does not answer holds that up.
+    #[cfg(not(target_os = "android"))]
+    pub fn quit(&self) {
+        const PATIENCE: Duration = Duration::from_secs(2);
+        self.stop();
+        let ended = self
+            .ended
+            .wait_timeout_while(self.lock(), PATIENCE, |run| run.control.is_some());
+        drop(ended.unwrap());
     }
 
     /// Ends the run, if any, and changes the profile. The caller then starts another run.

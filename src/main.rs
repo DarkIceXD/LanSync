@@ -65,7 +65,7 @@ enum Command {
         /// Address to call besides the devices found on the LAN. With --once, use only this address.
         #[arg(long, value_name = "IP[:PORT]", value_parser = parse_address)]
         connect: Option<SocketAddrV4>,
-        /// Seconds between the rounds this device starts with another one.
+        /// Seconds between the rounds this device starts with another one. While nothing changes in a large folder, this can grow to 30.
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=86400))]
         interval: u64,
         /// Exit after one sync round. Files that need your attention return exit status 2.

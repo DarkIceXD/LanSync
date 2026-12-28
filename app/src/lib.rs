@@ -8,6 +8,8 @@ mod platform;
 mod session;
 mod ui;
 
+#[cfg(not(target_os = "android"))]
+use nsh_core::element::desktop::on_app_quit;
 use nsh_core::{element::desktop::window, prelude::*};
 use session::Session;
 use std::sync::{Arc, OnceLock};
@@ -28,6 +30,16 @@ pub fn App() -> impl IntoElement {
             .map(|state| SESSION.get_or_init(|| Session::new(state)).clone())
             .map_err(|e| session::sentence(&e)),
     };
+    // Without this, the next run would read every file again if this one was
+    // short. On Android, sync goes on without the window.
+    #[cfg(not(target_os = "android"))]
+    if let Ok(session) = session.clone() {
+        on_app_quit(move || {
+            // What a future does here is cut off after 200 ms.
+            session.quit();
+            async {}
+        });
+    }
     window()
         .id("main")
         .title("LANSync")

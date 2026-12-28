@@ -237,7 +237,7 @@ fn one_file_that_cannot_be_stored_leaves_the_others_alone() -> Result<()> {
         return Ok(()); // Nothing is closed to an administrator.
     }
     let mut room = Room::default();
-    let mut obstacle = |path| tree.obstacle(path, Some(content("x")), &mut room);
+    let mut obstacle = |path| tree.obstacle(path, Some(content("x")), 0, &mut room);
     assert!(obstacle("closed/new").is_some());
     assert!(obstacle("open/new").is_none());
     let results = store(
@@ -308,6 +308,26 @@ fn files_keep_their_permissions() -> Result<()> {
 }
 
 #[test]
+fn only_the_rest_of_a_file_needs_space() -> Result<()> {
+    let folder = Folder::new()?;
+    let control = quiet();
+    let tree = folder.open(&control)?;
+    let file = |size| {
+        Some(Content {
+            size,
+            ..content("")
+        })
+    };
+    let mut room = Room::default();
+    assert!(tree.obstacle("a", file(0), 0, &mut room).is_none());
+    room.drives.values_mut().for_each(|free| *free = 6);
+    assert!(tree.obstacle("a", file(10), 3, &mut room).is_some());
+    assert!(tree.obstacle("a", file(10), 4, &mut room).is_none());
+    assert!(tree.obstacle("b", file(1), 0, &mut room).is_some());
+    Ok(())
+}
+
+#[test]
 fn a_large_file_continues_where_it_stopped() -> Result<()> {
     let folder = Folder::new()?;
     let control = quiet();
@@ -323,6 +343,7 @@ fn a_large_file_continues_where_it_stopped() -> Result<()> {
     // The same content continues even under another name.
     let mut batch = tree.batch();
     assert_eq!(batch.arrived("b", new), first.len() as u64);
+    assert_eq!(batch.arrived("twin", new), 0, "it is used up by then");
     let mut incoming = batch.incoming("b", new, first.len() as u64)?;
     incoming.write(rest.as_bytes())?;
     incoming.finish()?;

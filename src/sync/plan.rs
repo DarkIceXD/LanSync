@@ -12,58 +12,66 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 
 // The caller has verified absences against the open root. A recreated root lost
-// its local copies, so peers must be allowed to supply them again.
+// its local copies, so peers must be allowed to supply them again. What it has
+// instead is no edit of the version on record. Also returns the changed paths.
 pub(super) fn observe(
     mut index: Manifest,
     found: BTreeMap<String, Content>,
     recovering: bool,
     device: Author,
-) -> Result<(Manifest, bool)> {
-    let mut changed = false;
+) -> Result<(Manifest, Vec<String>)> {
+    let mut changed = Vec::new();
     if recovering {
-        let before = index.len();
-        index.retain(|path, entry| entry.file.is_none() || found.contains_key(path));
-        changed = index.len() != before;
+        index.retain(|path, entry| {
+            let same = entry.file.is_none() || entry.file.as_ref() == found.get(path);
+            if !same {
+                changed.push(path.clone());
+            }
+            same
+        });
     } else {
         for (path, entry) in &mut index {
             if entry.file.is_some() && !found.contains_key(path) {
                 entry.file = None;
                 entry.deleted = now();
                 entry.clock.tick(device)?;
-                changed = true;
+                changed.push(path.clone());
             }
         }
     }
     for (path, file) in found {
-        let entry = index.entry(path).or_default();
-        if entry.file != Some(file) {
-            entry.file = Some(file);
-            entry.deleted = 0;
-            entry.clock.tick(device)?;
-            changed = true;
+        if index
+            .get(&path)
+            .is_some_and(|entry| entry.file == Some(file))
+        {
+            continue;
         }
+        changed.push(path.clone());
+        let entry = index.entry(path).or_default();
+        entry.file = Some(file);
+        entry.deleted = 0;
+        entry.clock.tick(device)?;
     }
-    changed |= forget(&mut index, MAX_DELETED);
+    changed.extend(forget(&mut index, MAX_DELETED));
     Ok((index, changed))
 }
 
 // Deletions only matter to devices that still have the file. The older one is,
-// the less likely that is. All devices forget the same ones.
-fn forget(index: &mut Manifest, limit: usize) -> bool {
+// the less likely that is. All devices forget the same ones. Returns their paths.
+fn forget(index: &mut Manifest, limit: usize) -> Vec<String> {
     let deleted = index.iter().filter(|(_, entry)| entry.file.is_none());
     let mut deleted: Vec<_> = deleted.map(|(path, e)| (e.deleted, path.clone())).collect();
-    let Some(excess) = deleted
-        .len()
-        .checked_sub(limit)
-        .filter(|excess| *excess > 0)
-    else {
-        return false;
-    };
+    let excess = deleted.len().saturating_sub(limit);
+    if excess == 0 {
+        return Vec::new();
+    }
     deleted.sort_unstable();
-    for (_, path) in &deleted[..excess] {
+    deleted.truncate(excess);
+    let forgotten: Vec<_> = deleted.into_iter().map(|(_, path)| path).collect();
+    for path in &forgotten {
         index.remove(path);
     }
-    true
+    forgotten
 }
 
 #[derive(Debug, PartialEq)]
@@ -328,8 +336,8 @@ mod tests {
         for (path, deleted) in [("a", 3), ("b", 1), ("c", 2), ("d", 2)] {
             index.get_mut(path).unwrap().deleted = deleted;
         }
-        assert!(!forget(&mut index, 4));
-        assert!(forget(&mut index, 2));
+        assert!(forget(&mut index, 4).is_empty());
+        assert_eq!(forget(&mut index, 2), ["b", "c"]);
         assert_eq!(index.keys().collect::<Vec<_>>(), ["a", "d", "file"]);
     }
 
@@ -445,7 +453,7 @@ mod tests {
         let observe = |recovering| {
             let (index, changed) =
                 observe(before.clone(), BTreeMap::new(), recovering, author("a")).unwrap();
-            assert!(changed);
+            assert_eq!(changed, ["live"]);
             index
         };
         let deleted = &observe(false)["live"];
@@ -454,6 +462,22 @@ mod tests {
         let restored = observe(true);
         assert!(!restored.contains_key("live"));
         assert_eq!(restored["deleted"], before["deleted"]);
+    }
+
+    #[test]
+    fn an_older_folder_that_comes_back_has_no_newer_edits() -> Result<()> {
+        let version = |digit| entry(&[("a", 5), ("b", 2)], Some(hash(digit)));
+        let before: Manifest = [("same", '1'), ("edited", '2'), ("missing", '3')]
+            .map(|(path, digit)| (path.to_owned(), version(digit)))
+            .into();
+        let found = [("same", '1'), ("edited", '9')]
+            .map(|(path, digit)| (path.to_owned(), version(digit).file.unwrap()));
+        let (index, changed) = observe(before.clone(), found.into(), true, author("new"))?;
+        assert_eq!(changed, ["edited", "missing", "edited"]);
+        assert_eq!(index["same"], before["same"]);
+        assert!(!index.contains_key("missing"));
+        assert_eq!(decide(&index["edited"], &before["edited"]), Action::Resolve);
+        Ok(())
     }
 
     #[test]

@@ -160,15 +160,14 @@ impl Dir {
     /// Moves a file or folder, but never over an existing one.
     pub fn rename(&self, name: &str, to: &Self, new: &str) -> io::Result<()> {
         match at::renameat_with(&self.0, name, &to.0, new, RenameFlags::NOREPLACE) {
-            #[cfg(target_os = "android")]
             Err(Errno::INVAL) => self.rename_checked(name, to, new),
             result => Ok(result?),
         }
     }
 
-    // Android's shared storage offers neither NOREPLACE nor hard links. Looking
-    // first leaves a short gap in which another app could create the same name.
-    #[cfg(any(target_os = "android", test))]
+    // Android's shared storage and some drives on Linux, such as NTFS through
+    // ntfs-3g, have no NOREPLACE, nor do all of them have hard links. Looking
+    // first leaves a short gap in which another program could create the name.
     fn rename_checked(&self, name: &str, to: &Self, new: &str) -> io::Result<()> {
         if to.kind(new)?.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());

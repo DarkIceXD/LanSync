@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     rc::Rc,
@@ -107,6 +107,8 @@ pub struct Batch<'t> {
     places: HashMap<String, Rc<Place>>,
     /// The folders with new ones in them, which are not durable yet.
     grown: HashMap<String, Rc<Place>>,
+    /// The parts of files that `arrived` told of.
+    claimed: BTreeSet<Digest>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -119,6 +121,7 @@ impl<'t> Batch<'t> {
             tree,
             places: HashMap::new(),
             grown: HashMap::new(),
+            claimed: BTreeSet::new(),
         }
     }
 
@@ -163,7 +166,8 @@ impl<'t> Batch<'t> {
         Ok(place)
     }
 
-    /// How much of a file arrived before an interruption.
+    /// How much of a file arrived before an interruption. Files with the same
+    /// content share that part, and only the first one can continue with it.
     pub fn arrived(&mut self, path: &str, new: Content) -> u64 {
         if new.size < LARGE {
             return 0;
@@ -175,7 +179,10 @@ impl<'t> Batch<'t> {
         };
         let place = check_path(path).and_then(|()| self.place(split(path).0, false));
         let arrived = place.ok().and_then(|place| find(place).ok());
-        arrived.filter(|size| *size <= new.size).unwrap_or(0)
+        let arrived = arrived.filter(|size| (1..=new.size).contains(size));
+        arrived
+            .filter(|_| self.claimed.insert(new.hash))
+            .unwrap_or(0)
     }
 
     /// Prepares for a file of which this much arrived before.

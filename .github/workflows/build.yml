@@ -1,0 +1,114 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # These would only make the cache larger.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  container:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux, android]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Holds the compiled dependencies. What is in this repository compiles every time.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/cache
+          key: ${{ matrix.target }}-${{ hashFiles('.devcontainer/Dockerfile', 'Cargo.lock', 'Cargo.toml', 'app/Cargo.toml') }}
+      - name: Start the dev container
+        run: |
+          sudo rm -rf /usr/local/lib/android # Makes room; the container has its own.
+          mkdir -p ~/cache/registry ~/cache/target
+          sudo chown -R 1000:1000 ~/cache # Its user is another one.
+          chmod -R a+rwX .
+          docker build --tag dev .devcontainer
+          docker run --detach --init --name dev --env CARGO_INCREMENTAL --env CARGO_PROFILE_DEV_DEBUG \
+            --volume ~/cache/registry:/home/ubuntu/.cargo/registry \
+            --volume ~/cache/target:/home/ubuntu/.cache/lansync/target \
+            --volume "$PWD:/src" --workdir /src dev sleep infinity
+      - name: Test
+        if: matrix.target == 'linux'
+        run: |
+          docker exec dev cargo fmt --all --check
+          docker exec dev cargo clippy --locked --workspace --all-targets -- --deny warnings
+          docker exec dev cargo test --locked --workspace
+          docker exec dev sh -c 'cargo build --locked && LANSYNC_BIN="$CARGO_TARGET_DIR/debug/lansync" python3 tests/test_sync.py'
+      - name: Add the signing key
+        if: matrix.target == 'android'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::warning::The ANDROID_KEYSTORE secret is missing, so this APK has a throwaway key. It cannot update an installed app."
+            exit
+          fi
+          keys=/home/ubuntu/.local/share/lansync-build/signing
+          docker exec --interactive dev sh -c "umask 077; base64 --decode >$keys/lansync.p12" <<<"$KEYSTORE"
+          docker exec --interactive dev sh -c "umask 077; cat >$keys/password" <<<"$PASSWORD"
+      - name: Package
+        run: docker exec dev packaging/build.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LANSync-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_MIN_STACK: 268435456 # The compiler needs more for nsh than Windows gives it.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('.github/workflows/build.yml', 'Cargo.lock', 'Cargo.toml', 'app/Cargo.toml') }}
+      # Keep the versions in step with the dev container. The image brings Inno Setup and Visual Studio.
+      - name: Install Rust, nsh and xxhash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          rustup default 1.99.1
+          curl -sSfLo "$RUNNER_TEMP/nsh.zip" https://github.com/longbridge/nsh/releases/download/v0.11.1/nsh-windows-x86_64.zip
+          echo "1fd76c6694523373cdcc0e7fdc9c9c18d3e8d4e8bd88e7c925d0a51134435be6 *$RUNNER_TEMP/nsh.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/nsh.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP\\nsh\\bin" >>"$GITHUB_PATH"
+          python3 -m pip install xxhash==4.1.0
+      - name: Test
+        run: |
+          cargo clippy --locked --workspace --all-targets -- --deny warnings
+          cargo test --locked --workspace
+          cargo build --locked
+          python3 tests/test_sync.py
+      - name: Package
+        run: packaging/build.sh windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LANSync-windows
+          path: dist/
+          if-no-files-found: error

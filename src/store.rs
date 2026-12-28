@@ -1,7 +1,7 @@
 //! Exclusive profile storage and the crash-recoverable file history.
 use crate::{
     files::Observed,
-    model::{Entry, Manifest},
+    model::{Entry, MISSING, Manifest},
     os,
     profile::Config,
 };
@@ -22,7 +22,7 @@ const DIGESTS: &str = "digests.json";
 pub struct Store {
     pub(crate) dir: PathBuf,
     _lock: File,
-    /// What the saved index contains, as long as the log adds nothing to it.
+    /// The saved index with everything in the log, as long as nothing adds to that.
     index: Cell<Option<Manifest>>,
 }
 
@@ -74,7 +74,7 @@ impl Store {
     /// Records changes to files that are about to happen. If this process ends
     /// before it can commit them, their content tells which of them did.
     pub(crate) fn plan<'a>(&self, rows: impl Iterator<Item = (&'a str, &'a Entry)>) -> Result<()> {
-        self.append(rows.map(|(path, entry)| (false, path, entry)))
+        self.append(&lines(rows.map(|(path, entry)| (false, path, entry)))?)
     }
 
     /// Records changes that happened, before a receipt says so.
@@ -82,17 +82,24 @@ impl Store {
         &self,
         rows: impl Iterator<Item = (&'a str, &'a Entry)>,
     ) -> Result<()> {
-        self.append(rows.map(|(path, entry)| (true, path, entry)))
+        self.append(&lines(rows.map(|(path, entry)| (true, path, entry)))?)
     }
 
-    // The whole index is only saved once per round, so first sync does not
-    // rewrite a growing index for every batch.
-    fn append(&self, rows: impl Iterator<Item = impl Serialize>) -> Result<()> {
-        let mut text = Vec::new();
-        for row in rows {
-            serde_json::to_writer(&mut text, &row)?;
-            text.push(b'\n');
+    /// Records the entries at these paths, or that there are none any more.
+    /// The rest of the index has to be on record already.
+    // Rewriting it for every edit would take long and wear out the drive, so
+    // that waits until the log is just as large.
+    pub(crate) fn record(&self, index: &Manifest, paths: &[String]) -> Result<()> {
+        let size = |name| fs::metadata(self.dir.join(name)).map_or(0, |file| file.len());
+        let entry = |path| index.get(path).unwrap_or(&MISSING);
+        let text = lines(paths.iter().map(|path| (true, path, entry(path))))?;
+        match size(LOG) + text.len() as u64 > size(INDEX) {
+            true => self.checkpoint(index),
+            false => self.append(&text),
         }
+    }
+
+    fn append(&self, text: &[u8]) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -100,7 +107,7 @@ impl Store {
         let path = self.dir.join(LOG);
         let exists = path.try_exists()?;
         let mut file = os::private_file().append(true).open(path)?;
-        file.write_all(&text)?;
+        file.write_all(text)?;
         file.sync_all()?;
         match exists {
             true => Ok(()),
@@ -108,17 +115,14 @@ impl Store {
         }
     }
 
-    /// Saves an index that has every change in the log. Keeps it at hand, too.
-    pub(crate) fn put_index(&self, index: Manifest, changed: bool) -> Result<()> {
-        if changed || self.dir.join(LOG).try_exists()? {
-            self.checkpoint(&index)?;
-        }
+    /// Keeps an index at hand that is on record with every change.
+    pub(crate) fn put_index(&self, index: Manifest) {
         self.index.set(Some(index));
-        Ok(())
     }
 
-    /// Returns the index with every change that was committed, along with those
-    /// that were only planned. Until the next checkpoint, the log keeps both.
+    /// Returns the index with every change that was committed. If it was not at
+    /// hand, also returns those that were only planned, as this can follow an
+    /// interruption. Then nothing may add to the log before the next checkpoint.
     pub(crate) fn take_index(&self) -> Result<(Manifest, Option<Manifest>)> {
         if let Some(index) = self.index.take() {
             return Ok((index, None));
@@ -140,11 +144,15 @@ impl Store {
                 return Ok((index, Some(planned)));
             }
             let (happened, path, entry): (bool, String, Entry) = serde_json::from_slice(&row)?;
-            if happened {
-                planned.remove(&path);
-                index.insert(path, entry);
-            } else {
+            if !happened {
                 planned.insert(path, entry);
+                continue;
+            }
+            planned.remove(&path);
+            if entry == MISSING {
+                index.remove(&path);
+            } else {
+                index.insert(path, entry);
             }
         }
     }
@@ -192,6 +200,15 @@ impl Store {
     }
 }
 
+fn lines(rows: impl Iterator<Item = impl Serialize>) -> Result<Vec<u8>> {
+    let mut text = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut text, &row)?;
+        text.push(b'\n');
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,13 +234,45 @@ mod tests {
             assert_eq!(index["done"], entry);
             assert_eq!(planned.unwrap().keys().collect::<Vec<_>>(), ["open"]);
         }
-        store.put_index(store.take_index()?.0, false)?;
+        store.checkpoint(&store.take_index()?.0)?;
         assert!(!store.dir.join(LOG).exists());
         assert!(store.take_index()?.1.is_none());
         // An index at hand must not hide what came after it.
-        store.put_index(store.take_index()?.0, false)?;
+        store.put_index(store.take_index()?.0);
         store.commit(rows(&["new"]))?;
         assert_eq!(store.take_index()?.0.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn small_changes_do_not_rewrite_the_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let store = Store::open(&state)?;
+        let entry = |count| model::entry(&[("a", count)], None);
+        let names = (0..100).map(|i| i.to_string());
+        let mut index: Manifest = names.map(|name| (name, entry(1))).collect();
+        store.checkpoint(&Manifest::new())?;
+        let all: Vec<_> = index.keys().cloned().collect();
+        store.record(&index, &all)?;
+        assert!(!store.dir.join(LOG).exists(), "saved at once");
+        let saved = fs::read(store.dir.join(INDEX))?;
+        index.insert("7".into(), entry(2));
+        index.remove("8");
+        store.record(&index, &["7".into(), "8".into()])?;
+        store.put_index(index.clone());
+        assert_eq!(fs::read(store.dir.join(INDEX))?, saved);
+        drop(store);
+        let store = Store::open(&state)?;
+        assert!(store.take_index()? == (index.clone(), Some(Manifest::new())));
+        // The log must not grow without end.
+        for count in 3..200 {
+            index.insert("7".into(), entry(count));
+            store.record(&index, &["7".into()])?;
+            let size = |name| fs::metadata(store.dir.join(name)).map_or(0, |file| file.len());
+            assert!(size(LOG) <= size(INDEX));
+        }
+        assert!(store.take_index()?.0 == index);
         Ok(())
     }
 

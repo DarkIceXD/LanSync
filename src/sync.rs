@@ -21,7 +21,7 @@ use manifest::Remote;
 use plan::{Action, Plan, Way, decide};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 // Without a group, this tells the other device that it was removed.
@@ -139,7 +139,8 @@ fn greet(
         store.save_config(config)?;
     }
     changes.into_iter().for_each(|change| control.emit(change));
-    Ok(())
+    // The other device can know that this one's inviter was removed.
+    config.ensure_member()
 }
 
 fn swap<T: serde::Serialize, U: serde::de::DeserializeOwned>(
@@ -205,6 +206,7 @@ fn keep_unavailable(
 fn refuse(tree: &Tree, scan: &Scan, index: &Manifest, remote: &Remote) -> BTreeMap<String, Reason> {
     let mut refused = BTreeMap::new();
     let mut room = Room::default();
+    let mut batch = tree.batch();
     let mut leaving = BTreeSet::new();
     let mut arriving = Vec::new();
     for (path, here, there) in remote.pairs(index) {
@@ -215,7 +217,10 @@ fn refuse(tree: &Tree, scan: &Scan, index: &Manifest, remote: &Remote) -> BTreeM
             Action::Resolve => there.file.is_some(),
         };
         let reason = scan.reason(path).cloned();
-        let obstacle = || tree.obstacle(path, there.file, &mut room);
+        let obstacle = || {
+            let arrived = there.file.map_or(0, |file| batch.arrived(path, file));
+            tree.obstacle(path, there.file, arrived, &mut room)
+        };
         if let Some(reason) = reason.or_else(|| receives.then(obstacle).flatten()) {
             refused.insert(path.to_owned(), reason);
         } else if receives && there.file.is_none() {
@@ -244,7 +249,16 @@ fn check_capacity(local: usize, remote: usize) -> Result<()> {
     Ok(())
 }
 
-/// Runs a round. Returns the other device and how many files need the user.
+/// What a round came to.
+pub struct Outcome {
+    pub device: [u8; 32],
+    /// How many files need the user.
+    pub unresolved: usize,
+    /// How long it took both devices to find that there is nothing to do.
+    pub idle: Option<Duration>,
+}
+
+/// Runs a round with another device.
 pub fn sync(
     mut ch: Channel,
     peer: Peer,
@@ -252,7 +266,7 @@ pub fn sync(
     store: &Store,
     tree: &Tree,
     control: &Control,
-) -> Result<([u8; 32], usize)> {
+) -> Result<Outcome> {
     let mut config = store.config()?;
     let device = match peer {
         Peer::Unverified(device) => device,
@@ -272,19 +286,28 @@ pub fn sync(
         name: name.clone(),
     }));
     let identity = config.identity();
-    let author = Author::of(&config.author.unwrap_or(identity));
     let recovering = config.generation != tree.generation;
+    if recovering {
+        // An older folder can have come back, whose files are no new edits. As
+        // in `change_folder`, a new author makes them unrelated to later ones.
+        config.author = Some(rand::random());
+    }
+    let author = Author::of(&config.author.unwrap_or(identity));
     let started = Instant::now();
     let mut scan = tree.scan()?;
     let scanned = Instant::now();
     let (mut previous, planned) = store.take_index()?;
     let interrupted = planned.is_some();
     complete(tree, &scan, &mut previous, planned.unwrap_or_default());
-    keep_unavailable(tree, &mut scan, &previous, control)?;
+    // What an older folder has there is unknown, so that keeps no version.
+    if !recovering {
+        keep_unavailable(tree, &mut scan, &previous, control)?;
+    }
     let found = std::mem::take(&mut scan.files);
     let (mut index, changed) = plan::observe(previous, found, recovering, author)?;
-    if changed || interrupted {
-        store.checkpoint(&index)?;
+    match interrupted {
+        true => store.checkpoint(&index)?,
+        false => store.record(&index, &changed)?,
     }
     if recovering {
         config.generation = tree.generation;
@@ -365,10 +388,11 @@ pub fn sync(
     .execute(plan)?;
     report(control, &failed);
     skipped.extend(failed);
-    let changed = !updates.is_empty();
+    let changed: Vec<_> = updates.keys().cloned().collect();
     index.extend(updates);
     execute::choices(control, &index);
-    store.put_index(index, changed)?;
+    store.record(&index, &changed)?;
+    store.put_index(index);
     ch.write_json(&"complete")?;
     ensure!(
         ch.read_json::<String>()? == "complete",
@@ -385,5 +409,10 @@ pub fn sync(
         "manifest_records": sent.records,
     })));
     let blocked = |reason: &&Reason| matches!(reason, Reason::Blocked(_));
-    Ok((device, skipped.values().filter(blocked).count()))
+    let nothing = scan.hashed_bytes == 0 && sent.records == 0;
+    Ok(Outcome {
+        device,
+        unresolved: skipped.values().filter(blocked).count(),
+        idle: nothing.then(|| started.elapsed()),
+    })
 }

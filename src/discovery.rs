@@ -262,9 +262,10 @@ impl Contacts {
     }
 
     /// Leaves the calls to a device to that device for as long as it makes them.
-    pub fn called_by(&mut self, device: &[u8; 32], now: Instant) {
+    /// It called just now, and rests at least until then.
+    pub fn called_by(&mut self, device: &[u8; 32], until: Instant) {
         if let Some(seen) = self.members.get_mut(device) {
-            seen.patience = now + BEACON_TTL;
+            seen.patience = until + BEACON_TTL;
         }
     }
 
@@ -327,6 +328,9 @@ mod tests {
         assert!(hub.elect(all, at(6)).is_empty());
         hub.called_by(&[2; 32], at(6));
         assert_eq!(hub.elect(all, at(7)), [address(3)]);
+        // Devices whose folder takes long to look at call less often.
+        hub.called_by(&[3; 32], at(30));
+        assert_eq!(hub.elect(all, at(36)), [address(2)]);
 
         // A new hub first waits for the calls that the former one received.
         let mut second = contacts(2, &[1, 3]);

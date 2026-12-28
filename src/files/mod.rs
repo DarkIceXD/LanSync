@@ -578,8 +578,14 @@ impl<'a> Tree<'a> {
     }
 
     /// Why a change that another device made cannot happen here, as far as
-    /// that shows in advance.
-    pub fn obstacle(&self, path: &str, new: Option<Content>, room: &mut Room) -> Option<Reason> {
+    /// that shows in advance. This much of the file arrived already.
+    pub fn obstacle(
+        &self,
+        path: &str,
+        new: Option<Content>,
+        arrived: u64,
+        room: &mut Room,
+    ) -> Option<Reason> {
         if let Some(failure) = self.failed.borrow().get(path)
             && failure.new == new.map(|new| new.hash)
             && failure.at.elapsed() < Self::RETRY
@@ -594,7 +600,7 @@ impl<'a> Tree<'a> {
         if reason.is_some() {
             return reason.clone();
         }
-        let size = new.map_or(0, |new| new.size);
+        let size = new.map_or(0, |new| new.size).saturating_sub(arrived);
         let free = room.drives.get_mut(device)?;
         if size > *free {
             return Some(Reason::blocked("there is not enough free space"));

@@ -294,10 +294,15 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     fs::rename(&marker, moved.join(".lansync-work")).unwrap();
     app.press_window_close("main").unwrap();
     assert!(app.quit());
+    // Closing the window ends sync properly.
+    let mut app = open();
+    app.wait_for("Waiting to reconnect").unwrap();
+    app.press_window_close("main").unwrap();
+    assert!(app.quit());
+    drop(app);
+    assert_eq!(session.live().status, Status::Paused);
     // Opening the app starts sync, unless the user paused it before.
     for paused in [false, true] {
-        session.stop();
-        wait_until(&session, |status| !status.running());
         let mut app = open();
         if paused {
             app.wait_for("Start sync").unwrap();

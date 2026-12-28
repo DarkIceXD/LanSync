@@ -23,7 +23,7 @@ All devices need the same version of LANSync.
 
 All devices are equal: any of them can add others and sync with any other, so losing one doesn't stop the rest. To add a device, select **Add device** on any paired device.
 
-To remove a device, select **Remove** next to it on any other one. The files already on it stay there. Each of the others stops syncing with it once it syncs with a device that knows about the removal.
+To remove a device, select **Remove** next to it on any other one. The files already on it stay there. Each of the others stops syncing with it once it syncs with a device that knows about the removal. If the removed device added others that the one you removed it on had not heard of yet, those go as well; add them again if they are yours.
 
 To sync another folder, select **Change folder**. The new one fills up from the other devices, which get the files that are already in it. The files in the former folder stay there, but no longer sync.
 

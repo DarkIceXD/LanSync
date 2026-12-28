@@ -50,7 +50,7 @@ pub async fn copy_code(code: String) -> Result<()> {
     Ok(())
 }
 
-/// Syncs until the app closes. Every committed file is durable, so that needs no cleanup.
+/// Syncs until the app quits, which ends the session.
 pub async fn start(session: Arc<Session>) -> Result<()> {
     session.begin()?;
     thread::spawn(move || session.run(|_, _| ()));

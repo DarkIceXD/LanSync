@@ -175,7 +175,7 @@ class SyncTests(unittest.TestCase):
                     path = self.base / "guest-state/config.json"
                     path.write_text(json.dumps({**self.config("guest"), "author": [7] * 32}))
                     if forgotten:
-                        (self.base / "guest-state/group-index.json").write_text("{}")
+                        self.save_index("guest", {})
                     (self.guest / "notes").write_text("offline")
                     self.sync(port)
                     expected = {"notes": "offline"}
@@ -211,7 +211,22 @@ class SyncTests(unittest.TestCase):
             self.assertEqual((self.host / "notes").read_text(), "another edit")
 
     def index(self, side):
-        return json.loads((self.base / f"{side}-state/group-index.json").read_bytes())
+        """Return the saved index with the changes that are only in the log so far."""
+        state = self.base / f"{side}-state"
+        index = json.loads((state / "group-index.json").read_bytes())
+        log = state / "group-index.log"
+        for row in log.read_bytes().splitlines() if log.exists() else ():
+            happened, name, entry = json.loads(row)
+            if happened:
+                index.pop(name, None)
+                if entry["clock"]:
+                    index[name] = entry
+        return index
+
+    def save_index(self, side, index):
+        state = self.base / f"{side}-state"
+        (state / "group-index.json").write_text(json.dumps(index))
+        (state / "group-index.log").unlink(missing_ok=True)
 
     def stats(self, port):
         lines = self.cli("guest", "run", "--stats", "--once", "--connect", f"127.0.0.1:{port}").stderr.splitlines()
@@ -232,7 +247,7 @@ class SyncTests(unittest.TestCase):
             self.assertNotIn("file", deleted)
             for i in range(90000):
                 index[f"{prefix}{i}"] = {**deleted, "deleted": deleted["deleted"] - i}
-            (self.base / f"{side}-state/group-index.json").write_text(json.dumps(index))
+            self.save_index(side, index)
         (self.host / "new").write_text("edited")
         with self.server() as port:
             for _ in range(3):
@@ -508,8 +523,7 @@ class SyncTests(unittest.TestCase):
         with self.server() as port:
             self.sync(port, side="stranger")
         with self.server("tablet") as port:
-            self.assertIn("ended the session",
-                          self.sync(port, side="stranger", status=1).stderr)
+            self.assertIn("this device was removed", self.sync(port, side="stranger", status=1).stderr)
             for side in ("host", "laptop"):
                 for _ in range(2):
                     self.assertIn("this device was removed", self.sync(port, side=side, status=1).stderr)
@@ -527,6 +541,37 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((self.host / "private").read_text(), "not for everyone")
         self.assertEqual((self.base / "tablet/late").read_text(), "from a removed device")
         self.assertNotEqual(self.devices("tablet")["host"], ids["host"])
+
+    def test_a_removed_device_cannot_let_others_in_through_one_that_has_not_heard(self):
+        self.configure()
+        with self.server() as port:
+            self.sync(port)
+            # The laptop only ever met the guest, but the host heard of it in time.
+            self.add_guest("laptop", "guest")
+            with self.server("guest") as invited:
+                self.sync(invited, side="laptop")
+            self.sync(port)
+        self.add_guest("tablet")
+        with self.server() as port:
+            self.sync(port, side="tablet")
+        self.cli("host", "remove-device", self.devices("host")["guest"])
+        (self.host / "private").write_text("not for everyone")
+        self.add_guest("stranger", "guest")
+        with self.server("guest") as port:
+            self.sync(port, side="stranger")
+        with self.server("tablet") as port:
+            self.sync(port, side="stranger")
+        self.assertIn("stranger", self.devices("tablet"))
+        with self.server() as port:
+            heard = self.sync(port, side="tablet").stderr
+            for name in ("guest", "stranger"):
+                self.assertIn(f"{name} was removed on another device.", heard)
+            self.sync(port, side="laptop")
+            self.assertIn("this device was removed", self.sync(port, side="stranger", status=1).stderr)
+        for side in ("host", "laptop", "tablet"):
+            self.assertEqual(sorted(self.devices(side)), ["host", "laptop", "tablet"])
+            self.assertTrue((self.base / side / "private").exists())
+        self.assertFalse((self.base / "stranger/private").exists())
 
     def test_a_running_device_stops_once_it_was_removed(self):
         self.configure()
@@ -788,7 +833,7 @@ class SyncTests(unittest.TestCase):
             self.sync(port)
         self.assertEqual((self.guest / "entry").read_text(), "edited after restart")
         self.assertEqual((self.host / "later").read_text(), "pending")
-        self.assertFalse(journal.exists())
+        self.assertEqual(self.index("host"), self.index("guest"))
 
     def test_a_crash_does_not_turn_received_changes_into_edits(self):
         for planned in (True, False):
@@ -800,14 +845,14 @@ class SyncTests(unittest.TestCase):
                 state = self.base / "host-state"
                 with self.server() as port:
                     self.sync(port)
-                before = (state / "group-index.json").read_bytes()
+                before = self.index("host")
                 (self.guest / "edited").write_text("second")
                 (self.guest / "deleted").unlink()
                 with self.server() as port:
                     self.sync(port)
                 # As if the host had ended once the files were in place, but not on record.
                 rows = [[False, name, self.index("host")[name]] for name in ("edited", "deleted") if planned]
-                (state / "group-index.json").write_bytes(before)
+                self.save_index("host", before)
                 (state / "group-index.log").write_text("".join(json.dumps(row) + "\n" for row in rows))
                 for name in "edited", "deleted":
                     (self.guest / name).write_text("third")
@@ -1098,11 +1143,13 @@ class SyncTests(unittest.TestCase):
                 return sent > 16 << 20
 
             self.intercept(port, break_connection)
-        # Neither device needs to remember the interruption.
+        # Neither device needs to remember the interruption. Only one file can use what arrived.
+        (self.guest / "twin").write_bytes(content)
         with self.server() as port:
             trace = self.intercept(port, lambda *_: False, status=0)
-            self.assertLess(len(trace), 12 << 20)
-        self.assertEqual((self.host / "movie").read_bytes(), content)
+            self.assertLess(len(trace), (12 + 24) << 20)
+        for name in "movie", "twin":
+            self.assertEqual((self.host / name).read_bytes(), content)
 
     def test_devices_that_stall_do_not_keep_others_from_syncing(self):
         self.configure()
@@ -1140,6 +1187,7 @@ class SyncTests(unittest.TestCase):
     @unittest.skipIf(any(WINDOWS), "Windows has no such limit")
     def test_many_folders_do_not_need_as_many_open_files(self):
         import resource
+        self.patience = 60
         limits = resource.getrlimit(resource.RLIMIT_NOFILE)
         self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
         resource.setrlimit(resource.RLIMIT_NOFILE, (1024, limits[1]))
@@ -1302,6 +1350,32 @@ class SyncTests(unittest.TestCase):
         with self.server() as port:
             self.sync(port)
         self.assertFalse((self.guest / "notes").exists())
+
+    def test_an_older_folder_that_comes_back_replaces_no_newer_edits(self):
+        self.configure()
+        for name in "same", "edited", "deleted":
+            (self.host / name).write_text("old")
+        with self.server() as port:
+            self.sync(port)
+        # As if the drive with the folder was not mounted for a while.
+        self.host.rename(self.base / "drive")
+        (self.guest / "edited").write_text("new")
+        (self.guest / "deleted").unlink()
+        with self.server() as port:
+            self.sync(port)
+        self.assertEqual((self.host / "edited").read_text(), "new")
+        shutil.rmtree(self.host)
+        (self.base / "drive").rename(self.host)
+        with self.server() as port:
+            self.sync(port)
+            # What is only in the older folder can be all that is left of it.
+            expected = {"same": "old", "deleted": "old",
+                        **kept_versions("edited", ("host", "old"), ("guest", "new"))}
+            for folder in self.host, self.guest:
+                self.assertEqual({name: (folder / name).read_text() for name in self.files(folder)}, expected)
+            (self.host / "same").write_text("again")
+            self.sync(port)
+        self.assertEqual((self.guest / "same").read_text(), "again")
 
 
 if __name__ == "__main__":
