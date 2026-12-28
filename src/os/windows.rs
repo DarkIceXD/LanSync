@@ -107,14 +107,6 @@ impl Dir {
         fs::create_dir(self.at(name)?)
     }
 
-    /// Gives a folder that exists with other upper and lower case this name.
-    // Not every system takes a direct move for a change.
-    pub fn respell(&self, name: &str) -> io::Result<()> {
-        let between = format!("lansync-renaming-{:016x}", rand::random::<u64>());
-        self.rename(name, self, &between)?;
-        self.rename(&between, self, name)
-    }
-
     /// Opens a regular file for reading.
     pub fn read(&self, name: &str) -> io::Result<File> {
         let file = OpenOptions::new()

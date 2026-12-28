@@ -1,4 +1,8 @@
-use super::{batch::New, work::Move, *};
+use super::{
+    batch::New,
+    work::{Move, respell},
+    *,
+};
 use crate::control::Event;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -433,7 +437,7 @@ fn an_interrupted_change_is_undone_or_completed() -> Result<()> {
     // Neither the editor's file nor the one without a folder may get lost.
     let rescued = |path: &&String| path.starts_with("lansync-recovered-");
     assert_eq!(scan.files.keys().filter(rescued).count(), 2);
-    let names: Vec<_> = events
+    let mut names: Vec<_> = events
         .lock()
         .unwrap()
         .iter()
@@ -442,8 +446,20 @@ fn an_interrupted_change_is_undone_or_completed() -> Result<()> {
             _ => None,
         })
         .collect();
-    assert_eq!(names, ["reused", "gone/file"]);
+    names.sort(); // Each file system lists them in an order of its own.
+    assert_eq!(names, ["gone/file", "reused"]);
     assert_eq!(folder.waiting("saved"), 0);
+    Ok(())
+}
+
+#[test]
+fn a_folder_can_change_its_spelling() -> Result<()> {
+    let folder = Folder::new()?;
+    folder.write("album/photo", "photo")?;
+    // Where names do not ignore case, these differ, but the steps are the same.
+    respell(&Dir::open(folder.root.path())?, "album")?;
+    assert_eq!(folder.read("album/photo")?, "photo");
+    assert_eq!(fs::read_dir(folder.root.path())?.count(), 2); // One is the work folder.
     Ok(())
 }
 

@@ -37,8 +37,8 @@ fn statement(device: &[u8; 32], key: &VerifyingKey, name: &str) -> Vec<u8> {
 impl Member {
     fn vouched_by(&self, inviter: &Member) -> bool {
         let statement = statement(&self.device, &self.key, &self.name);
-        let verified = inviter.key.verify_strict(&statement, &self.certificate);
-        self.inviter == inviter.device && verified.is_ok()
+        let verified = || inviter.key.verify_strict(&statement, &self.certificate);
+        self.inviter == inviter.device && verified().is_ok()
     }
 }
 
@@ -71,6 +71,9 @@ pub struct Group {
     /// device needs a new identity and invitation. Each comes with the members
     /// it invited that whoever removed it knew of, as only those stay.
     pub removed: BTreeMap<String, BTreeSet<String>>,
+    /// The former members that let in someone who stays, as their keys prove that.
+    #[serde(default)]
+    pub former: Vec<Member>,
 }
 
 impl Group {
@@ -80,6 +83,7 @@ impl Group {
             secret: rand::random(),
             members: Vec::new(),
             removed: BTreeMap::new(),
+            former: Vec::new(),
         };
         group.add(device, introduction, device, signing);
         group
@@ -120,6 +124,10 @@ impl Group {
         find(&self.members, device)
     }
 
+    fn known(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().chain(&self.former)
+    }
+
     pub fn name(&self, device: &[u8; 32]) -> String {
         self.find(device)
             .map_or_else(|| short_id(device), |member| member.name.clone())
@@ -136,7 +144,7 @@ impl Group {
     }
 
     pub fn remove(&mut self, device: &[u8; 32]) {
-        let invited = self.members.iter().filter(|m| m.inviter == *device);
+        let invited = self.known().filter(|m| m.inviter == *device);
         let invited = invited.map(|m| HEXLOWER.encode(&m.device)).collect();
         let removed = self.removed.entry(HEXLOWER.encode(device));
         removed.or_insert(invited);
@@ -144,10 +152,18 @@ impl Group {
     }
 
     // Whether a removed device let this one in without the remover's knowledge.
-    // That it was removed does not reach it, so it can still hand out codes.
+    // That it was removed does not reach it, so it can still hand out codes, also
+    // through a device that it made up and calls removed.
     fn smuggled(&self, member: &Member) -> bool {
+        if member.inviter == member.device {
+            return false; // Nobody let in the first device.
+        }
         let known = self.removed.get(&HEXLOWER.encode(&member.inviter));
-        known.is_some_and(|known| !known.contains(&HEXLOWER.encode(&member.device)))
+        known.is_some_and(|known| {
+            let inviter = find(&self.former, &member.inviter);
+            !known.contains(&HEXLOWER.encode(&member.device))
+                || inviter.is_some_and(|inviter| self.smuggled(inviter))
+        })
     }
 
     // Drops and returns the members that are removed or smuggled in. The latter
@@ -162,12 +178,15 @@ impl Group {
             let member = self.members.remove(index);
             let removed = self.removed.entry(HEXLOWER.encode(&member.device));
             removed.or_default();
+            self.former.push(member.clone());
             expelled.push(member);
         }
         // Both devices of a round come to the same lists, which stay short.
-        let removed: BTreeSet<_> = self.removed.keys().cloned().collect();
-        for known in self.removed.values_mut() {
-            known.retain(|device| !removed.contains(device));
+        while let Some(index) = self.former.iter().position(|former| {
+            let mut others = self.known().filter(|m| m.device != former.device);
+            !others.any(|member| member.inviter == former.device)
+        }) {
+            self.former.remove(index);
         }
         expelled
     }
@@ -213,10 +232,17 @@ impl Group {
             ours.retain(|device| known.contains(device));
         }
         let before: BTreeSet<_> = self.members.iter().map(|m| m.device).collect();
-        for member in theirs.members {
-            if self.find(&member.device).is_none() {
-                self.members.push(member);
-            }
+        // Whoever is new needs a certificate from a device known here, which can
+        // be a former one. Otherwise, a removed device could make up members.
+        let mut new = [theirs.members, theirs.former].concat();
+        new.retain(|member| self.known().all(|known| known.device != member.device));
+        while let Some(index) = new.iter().position(|member| {
+            let mut known = self.known();
+            known.any(|inviter| member.vouched_by(inviter))
+        }) {
+            let member = new.remove(index);
+            new.retain(|other| other.device != member.device);
+            self.members.push(member);
         }
         let known = |member: &Member| before.contains(&member.device);
         let expelled = self.expel().into_iter().filter(known);
@@ -363,6 +389,71 @@ mod tests {
         assert!(here.merge(&[3; 32], late.clone())?.is_empty());
         assert_eq!(late.merge(&[1; 32], here)?.len(), 1);
         assert_eq!(active(&late), [1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_device_cannot_make_up_members() -> Result<()> {
+        let first = Group::found([1; 32], introduction(1), &signing(1));
+        let everyone = invite(&invite(&first, 1, 2), 2, 3);
+        let mut remover = everyone.clone();
+        remover.remove(&[2; 32]);
+        // Device 2 has no key but its own and those of devices it makes up.
+        let mut forged = everyone.clone();
+        forged.add([6; 32], introduction(6), [1; 32], &signing(2));
+        // It can also claim that a device 7 did that and was removed since.
+        let claim = |inviter: u8, key: u8| {
+            let mut group = invite(&everyone, 7, 6);
+            let mut made_up = everyone.clone();
+            made_up.add([7; 32], introduction(7), [inviter; 32], &signing(key));
+            group.former.extend(made_up.members.pop());
+            let invited = BTreeSet::from([HEXLOWER.encode(&[6; 32])]);
+            group.removed.insert(HEXLOWER.encode(&[7; 32]), invited);
+            group
+        };
+        // Until device 3 hears of the removal, only the last one can convince it.
+        for (theirs, convinced) in [
+            (forged, false),
+            (claim(1, 2), false),
+            (claim(7, 7), false),
+            (claim(2, 2), true),
+        ] {
+            let mut unaware = everyone.clone();
+            unaware.merge(&[2; 32], theirs)?;
+            assert_eq!(unaware.find(&[6; 32]).is_some(), convinced);
+            let (mut here, mut there) = (remover.clone(), unaware.clone());
+            here.merge(&[3; 32], unaware)?;
+            there.merge(&[1; 32], remover.clone())?;
+            assert_eq!((active(&here), active(&there)), (vec![1, 3], vec![1, 3]));
+            assert!(here.removed == there.removed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_stays_after_all_who_led_to_it_were_removed() -> Result<()> {
+        let first = Group::found([1; 32], introduction(1), &signing(1));
+        let absent = invite(&first, 1, 5);
+        let everyone = invite(&invite(&invite(&absent, 1, 2), 2, 4), 4, 3);
+        let mut others = everyone.clone();
+        for device in [4, 2, 1] {
+            others.remove(&[device; 32]);
+        }
+        assert_eq!(active(&others), [3, 5]);
+        for before in [&absent, &everyone] {
+            let mut group = before.clone();
+            group.merge(&[5; 32], others.clone())?;
+            assert_eq!(active(&group), [3, 5]);
+            assert!(group.removed == others.removed);
+            let settled = group.clone();
+            group.merge(&[5; 32], others.clone())?;
+            assert!(group == settled);
+        }
+        // Nobody needs the keys of the former members any more.
+        assert_eq!(others.former.len(), 3);
+        others.remove(&[3; 32]);
+        others.remove(&[5; 32]);
+        assert!(others.former.is_empty());
         Ok(())
     }
 

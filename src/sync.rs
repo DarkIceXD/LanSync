@@ -27,17 +27,21 @@ use std::{
 // Without a group, this tells the other device that it was removed.
 fn send_group(ch: &mut Channel, group: Option<&Group>) -> Result<()> {
     ch.write_json(&group.map(|group| (&group.secret, &group.members)))?;
-    group.map_or(Ok(()), |group| ch.write_json(&group.removed))
+    group.map_or(Ok(()), |group| {
+        ch.write_json(&(&group.removed, &group.former))
+    })
 }
 
 fn receive_group(ch: &mut Channel) -> Result<Option<Group>> {
     let Some((secret, members)) = ch.read_json()? else {
         return Ok(None);
     };
+    let (removed, former) = ch.read_json()?;
     Ok(Some(Group {
         secret,
         members,
-        removed: ch.read_json()?,
+        removed,
+        former,
     }))
 }
 

@@ -33,7 +33,7 @@ public final class SyncService extends Service {
 
   /** How long to look for other devices before the phone may sleep, in milliseconds. */
   private static final long SEARCH = 60_000;
-  /** How long to wait for the next round with another device. */
+  /** How long to wait after a transfer for the next round with another device. */
   private static final long GAP = 10_000;
   /** How long the phone may sleep in between. */
   private static final long SLEEP = 15 * 60_000;
@@ -152,9 +152,12 @@ public final class SyncService extends Service {
   private void show(String status, int percent, boolean busy) {
     getSystemService(NotificationManager.class).notify(NOTICE, notification(status, percent));
     main.post(() -> {
+      // Rounds that find nothing follow each other faster than this, so if they
+      // counted, the phone would never sleep.
+      if (percent >= 0) stayAwake(GAP);
       if (this.busy == busy) return;
       this.busy = busy;
-      stayAwake(GAP);
+      update();
     });
   }
 

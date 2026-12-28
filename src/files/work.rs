@@ -299,6 +299,14 @@ fn rescue(saved: &Dir, slot: &str, folder: &Dir, name: &str, control: &Control) 
     Ok(())
 }
 
+/// Gives a folder that exists with other upper and lower case this name.
+// Not every system takes a direct move for a change.
+pub fn respell(parent: &Dir, name: &str) -> io::Result<()> {
+    let between = format!("lansync-renaming-{:016x}", random::<u64>());
+    parent.rename(name, parent, &between)?;
+    parent.rename(&between, parent, name)
+}
+
 /// Opens a folder on the way to a file, which may not exist yet. Also returns
 /// whether the parent has to be synced for this to last.
 pub fn step(parent: &Dir, name: &str, create: bool, ignores_case: bool) -> Result<(Dir, bool)> {
@@ -318,7 +326,7 @@ pub fn step(parent: &Dir, name: &str, create: bool, ignores_case: bool) -> Resul
                 !holds_files(&parent.child(name)?)?,
                 "a folder whose name only differs in upper and lower case from {name:?} is in the way"
             );
-            parent.respell(name)?;
+            respell(parent, name)?;
             changed = true;
         }
         Some(Kind::File) => anyhow::bail!("a file named {name:?} is in the way"),

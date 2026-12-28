@@ -38,8 +38,8 @@ const PATIENCE: Duration = SECOND.saturating_mul(8);
 
 // Devices of a group start with this record. Any other first record is the start
 // of an invitation handshake.
-const GROUP: &[u8] = b"lansync/group/8";
-const INVITATION: &[u8] = b"lansync/invitation/8";
+const GROUP: &[u8] = b"lansync/group/9";
+const INVITATION: &[u8] = b"lansync/invitation/9";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {

@@ -60,14 +60,6 @@ impl Dir {
         Ok(at::mkdirat(&self.0, name, Mode::from_raw_mode(mode))?)
     }
 
-    /// Gives a folder that exists with other upper and lower case this name.
-    // Systems that ignore case take a direct move for one to the same name.
-    pub fn respell(&self, name: &str) -> io::Result<()> {
-        let between = format!("lansync-renaming-{:016x}", rand::random::<u64>());
-        self.rename(name, self, &between)?;
-        self.rename(&between, self, name)
-    }
-
     /// Opens a regular file for reading.
     pub fn read(&self, name: &str) -> io::Result<File> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -327,7 +319,7 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn default_state() -> Result<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_STATE_HOME") {
+    if let Some(dir) = env::var_os("XDG_STATE_HOME").filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir).join("lansync"));
     }
     let home = env::var_os("HOME").context("set HOME or supply --state")?;
@@ -389,15 +381,11 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_can_change_its_spelling() -> Result<()> {
+    fn a_folder_knows_its_names_and_its_drive() -> Result<()> {
         let base = tempfile::tempdir()?;
         let dir = Dir::open(base.path())?;
         dir.create_child("album", false)?;
-        fs::write(base.path().join("album/photo"), "photo")?;
         assert!(dir.has("album")? && !dir.has("Album")?);
-        // Here the names differ, but the steps are the same.
-        dir.respell("album")?;
-        assert_eq!(fs::read(base.path().join("album/photo"))?, b"photo");
         assert_eq!(dir.names()?, ["album"]);
         assert!(dir.writable() && dir.free()? > 0);
         assert_eq!(dir.mount()?, dir.child("album")?.mount()?);
