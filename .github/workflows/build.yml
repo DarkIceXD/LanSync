@@ -96,7 +96,7 @@ jobs:
           rustup default 1.99.1
           curl -sSfLo "$RUNNER_TEMP/nsh.zip" https://github.com/longbridge/nsh/releases/download/v0.11.1/nsh-windows-x86_64.zip
           echo "1fd76c6694523373cdcc0e7fdc9c9c18d3e8d4e8bd88e7c925d0a51134435be6 *$RUNNER_TEMP/nsh.zip" | sha256sum --check
-          unzip -q "$RUNNER_TEMP/nsh.zip" -d "$RUNNER_TEMP"
+          python3 -m zipfile -e "$RUNNER_TEMP/nsh.zip" "$RUNNER_TEMP"
           echo "$RUNNER_TEMP\\nsh\\bin" >>"$GITHUB_PATH"
           python3 -m pip install xxhash==4.1.0
       - name: Test
