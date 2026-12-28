@@ -183,7 +183,9 @@ fn desktop_pairing_sync_and_window_lifecycle() {
     assert!(app.screen().shows("guest-2"));
     // Changing settings interrupts sync, but does not end it.
     app.wait_for("Looking for devices").unwrap();
-    let moved = dir.path().join("moved");
+    // The app shows the real path, but the temporary one can hold links or short Windows names.
+    let profile = session.profile().unwrap().unwrap();
+    let moved = profile.folder.with_file_name("moved");
     fs::create_dir(&moved).unwrap();
     fs::write(moved.join("extra"), "new").unwrap();
     app.on_open_dialog(vec![moved.clone()]).unwrap();
